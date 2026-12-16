@@ -295,6 +295,8 @@ type SessionResponse struct {
 	TotalCount  uint64        `json:"total_count"`
 	Items       []SessionItem `json:"items"`
 	QueryTimeMs float64       `json:"query_time_ms"`
+	TimeClipped bool          `json:"time_clipped,omitempty"`
+	Notice      string        `json:"notice,omitempty"`
 }
 
 // DeviceInterfaceStat represents interface sampling status & bandwidth

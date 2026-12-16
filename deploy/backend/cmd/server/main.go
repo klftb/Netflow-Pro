@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"flow-analytics-backend/internal/alert"
@@ -23,7 +24,51 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func securityHeadersMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+		c.Header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net data:; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
+		c.Next()
+	}
+}
+
+func buildCORSMiddleware(rawOrigins string) gin.HandlerFunc {
+	var allowed []string
+	allowAll := false
+	for _, item := range strings.Split(rawOrigins, ",") {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == "*" {
+			allowAll = true
+		}
+		allowed = append(allowed, trimmed)
+	}
+	if len(allowed) == 0 {
+		return nil
+	}
+
+	cfg := cors.Config{
+		AllowMethods:  []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowHeaders:  []string{"Origin", "Content-Type", "Accept", "Authorization"},
+		ExposeHeaders: []string{"Content-Length"},
+	}
+	if allowAll {
+		cfg.AllowAllOrigins = true
+		cfg.AllowCredentials = false
+	} else {
+		cfg.AllowOrigins = allowed
+		cfg.AllowCredentials = true
+	}
+	return cors.New(cfg)
+}
+
 func main() {
+	listenHost := flag.String("listen", "0.0.0.0", "HTTP Server Bind Host (set 127.0.0.1 behind Nginx)")
 	port := flag.String("port", "8080", "HTTP Server Port")
 	chAddr := flag.String("ch-addr", "127.0.0.1:9000", "ClickHouse Native Address")
 	chDB := flag.String("ch-db", "ntopng", "ClickHouse Database")
@@ -31,6 +76,9 @@ func main() {
 	chPass := flag.String("ch-pass", "", "ClickHouse Password")
 	flag.Parse()
 
+	if envHost := os.Getenv("LISTEN_HOST"); envHost != "" {
+		*listenHost = envHost
+	}
 	if envPort := os.Getenv("PORT"); envPort != "" {
 		*port = envPort
 	}
@@ -38,7 +86,9 @@ func main() {
 		*chAddr = envAddr
 	}
 
-	log.Printf("[*] Starting Flow Analytics API Server on :%s", *port)
+	auth.InitJWTSecret()
+
+	log.Printf("[*] Starting Flow Analytics API Server on %s:%s", *listenHost, *port)
 	log.Printf("[*] Connecting to ClickHouse at %s (DB: %s)", *chAddr, *chDB)
 
 	repo, err := repository.NewClickHouseRepo(*chAddr, *chDB, *chUser, *chPass)
@@ -63,15 +113,12 @@ func main() {
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.Default()
+	r.Use(securityHeadersMiddleware())
 
-	// Enable CORS for frontend console
-	r.Use(cors.New(cors.Config{
-		AllowOrigins:     []string{"*"},
-		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization"},
-		ExposeHeaders:    []string{"Content-Length"},
-		AllowCredentials: true,
-	}))
+	// Restrict CORS to explicit CORS_ALLOWED_ORIGINS whitelist (same-origin by default)
+	if corsMW := buildCORSMiddleware(os.Getenv("CORS_ALLOWED_ORIGINS")); corsMW != nil {
+		r.Use(corsMW)
+	}
 
 	// Enforce JWT Authentication for API endpoints
 	r.Use(middleware.JWTAuthMiddleware())
@@ -167,7 +214,7 @@ func main() {
 	r.HEAD("/", serveIndex(indexPath))
 	r.Static("/frontend", staticDir)
 
-	addr := fmt.Sprintf("0.0.0.0:%s", *port)
+	addr := fmt.Sprintf("%s:%s", *listenHost, *port)
 	log.Printf("[+] RESTful API listening on http://%s", addr)
 	if err := r.Run(addr); err != nil {
 		log.Fatalf("[FATAL] Failed to start HTTP server: %v", err)

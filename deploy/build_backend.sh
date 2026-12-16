@@ -37,18 +37,22 @@ echo "[*] 当前 Go 引导版本: $(go version)"
 
 # 3. 执行纯静态无依赖编译 (CGO_ENABLED=0)
 cd "${BACKEND_SRC}"
-export GOPROXY="https://goproxy.cn,https://goproxy.io,direct"
+export GOPROXY="https://goproxy.cn,https://proxy.golang.org,direct"
 export GOSUMDB="sum.golang.google.cn"
 export GOTOOLCHAIN="auto"
 
-echo "[*] 正在拉取依赖并编译纯静态二进制 flow-server (CGO_ENABLED=0)..."
+echo "[*] 正在同步升级依赖清单并运行安全单元测试..."
+go mod tidy
+go test ./cmd/server ./internal/auth ./internal/controller ./internal/repository
+
+echo "[*] 正在编译纯静态二进制 flow-server (CGO_ENABLED=0)..."
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "${SCRIPT_DIR}/bin/flow-server" ./cmd/server
 chmod +x "${SCRIPT_DIR}/bin/flow-server"
 
 echo "[+] 编译成功: $(file "${SCRIPT_DIR}/bin/flow-server")"
 
 # 4. 同步部署到 /opt/flow-backend 并重启服务
-mkdir -p /opt/flow-backend/bin /opt/flow-backend/frontend /opt/flow-backend/config
+mkdir -p /opt/flow-backend/bin /opt/flow-backend/frontend /opt/flow-backend/config /opt/flow-backend/nginx
 cp -f "${SCRIPT_DIR}/bin/flow-server" /opt/flow-backend/bin/flow-server
 chmod +x /opt/flow-backend/bin/flow-server
 
@@ -58,6 +62,10 @@ fi
 
 if [ -f "${SCRIPT_DIR}/config/default_test_config.json" ]; then
     cp -f "${SCRIPT_DIR}/config/default_test_config.json" /opt/flow-backend/config/default_test_config.json
+fi
+
+if [ -f "${SCRIPT_DIR}/nginx/netflow-pro.conf" ]; then
+    cp -f "${SCRIPT_DIR}/nginx/netflow-pro.conf" /opt/flow-backend/nginx/netflow-pro.conf
 fi
 
 if systemctl list-unit-files | grep -q "flow-backend.service"; then

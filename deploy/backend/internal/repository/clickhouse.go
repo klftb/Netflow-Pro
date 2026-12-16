@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"sort"
 	"strings"
 	"time"
@@ -58,21 +59,112 @@ func (r *ClickHouseRepo) GetConn() driver.Conn {
 	return r.conn
 }
 
-func sanitize(s string) string {
-	s = strings.ReplaceAll(s, "'", "\\'")
-	s = strings.ReplaceAll(s, ";", "")
-	return strings.TrimSpace(s)
+// ValidateIPOrCIDR enforces strict IPv4/IPv6 or CIDR whitelist parsing and returns canonical normalized text.
+func ValidateIPOrCIDR(raw string, allowCIDR bool) (string, bool, error) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return "", false, nil
+	}
+	if strings.Contains(val, "/") {
+		if !allowCIDR {
+			return "", false, fmt.Errorf("invalid IP address %q: CIDR mask not allowed", val)
+		}
+		_, ipNet, err := net.ParseCIDR(val)
+		if err != nil {
+			return "", false, fmt.Errorf("invalid CIDR filter %q: %w", val, err)
+		}
+		return ipNet.String(), true, nil
+	}
+	ip := net.ParseIP(val)
+	if ip == nil {
+		return "", false, fmt.Errorf("invalid IP address %q", val)
+	}
+	return ip.String(), false, nil
 }
 
-func buildIPCondition(field, ipVal string) string {
-	ipVal = sanitize(ipVal)
-	if ipVal == "" {
-		return ""
+func appendIPCondition(field, raw string, args *[]interface{}) (string, error) {
+	norm, isCIDR, err := ValidateIPOrCIDR(raw, true)
+	if err != nil || norm == "" {
+		return "", err
 	}
-	if strings.Contains(ipVal, "/") {
-		return fmt.Sprintf("isIPAddressInRange(%s, '%s')", field, ipVal)
+	*args = append(*args, norm)
+	if isCIDR {
+		return fmt.Sprintf("isIPAddressInRange(%s, ?)", field), nil
 	}
-	return fmt.Sprintf("%s = '%s'", field, ipVal)
+	return fmt.Sprintf("%s = ?", field), nil
+}
+
+func appendDirectionalFlowIPFilters(exporterIP, srcIP, dstIP, direction string, conds *[]string, args *[]interface{}) error {
+	if strings.TrimSpace(exporterIP) != "" {
+		expIP, _, err := ValidateIPOrCIDR(exporterIP, false)
+		if err != nil {
+			return fmt.Errorf("invalid exporter_ip: %w", err)
+		}
+		*conds = append(*conds, "exporter_ip = ?")
+		*args = append(*args, expIP)
+	}
+
+	hasSrc := strings.TrimSpace(srcIP) != ""
+	hasDst := strings.TrimSpace(dstIP) != ""
+
+	if hasSrc && hasDst {
+		srcExpr, err := appendIPCondition("src_ip", srcIP, args)
+		if err != nil {
+			return fmt.Errorf("invalid src_ip: %w", err)
+		}
+		dstExpr, err := appendIPCondition("dst_ip", dstIP, args)
+		if err != nil {
+			return fmt.Errorf("invalid dst_ip: %w", err)
+		}
+		if direction == "all" {
+			revSrcExpr, err := appendIPCondition("src_ip", dstIP, args)
+			if err != nil {
+				return fmt.Errorf("invalid dst_ip: %w", err)
+			}
+			revDstExpr, err := appendIPCondition("dst_ip", srcIP, args)
+			if err != nil {
+				return fmt.Errorf("invalid src_ip: %w", err)
+			}
+			*conds = append(*conds, fmt.Sprintf("((%s AND %s) OR (%s AND %s))", srcExpr, dstExpr, revSrcExpr, revDstExpr))
+		} else {
+			*conds = append(*conds, fmt.Sprintf("(%s AND %s)", srcExpr, dstExpr))
+		}
+		return nil
+	}
+
+	if hasSrc {
+		srcExpr, err := appendIPCondition("src_ip", srcIP, args)
+		if err != nil {
+			return fmt.Errorf("invalid src_ip: %w", err)
+		}
+		if direction == "all" {
+			revExpr, err := appendIPCondition("dst_ip", srcIP, args)
+			if err != nil {
+				return fmt.Errorf("invalid src_ip: %w", err)
+			}
+			*conds = append(*conds, fmt.Sprintf("(%s OR %s)", srcExpr, revExpr))
+		} else {
+			*conds = append(*conds, srcExpr)
+		}
+		return nil
+	}
+
+	if hasDst {
+		dstExpr, err := appendIPCondition("dst_ip", dstIP, args)
+		if err != nil {
+			return fmt.Errorf("invalid dst_ip: %w", err)
+		}
+		if direction == "all" {
+			revExpr, err := appendIPCondition("src_ip", dstIP, args)
+			if err != nil {
+				return fmt.Errorf("invalid dst_ip: %w", err)
+			}
+			*conds = append(*conds, fmt.Sprintf("(%s OR %s)", dstExpr, revExpr))
+		} else {
+			*conds = append(*conds, dstExpr)
+		}
+	}
+	return nil
 }
 
 func formatBytes(b uint64) string {
@@ -135,9 +227,10 @@ func (r *ClickHouseRepo) QueryTrafficTrend(ctx context.Context, req model.TrendR
 	}
 
 	var filterConds []string
+	var filterArgs []interface{}
 
-	if req.ExporterIP != "" {
-		filterConds = append(filterConds, fmt.Sprintf("exporter_ip = '%s'", sanitize(req.ExporterIP)))
+	if err := appendDirectionalFlowIPFilters(req.ExporterIP, req.SrcIP, req.DstIP, req.Direction, &filterConds, &filterArgs); err != nil {
+		return nil, err
 	}
 	if req.IfIndex > 0 {
 		if req.Direction == "inbound" {
@@ -160,30 +253,6 @@ func (r *ClickHouseRepo) QueryTrafficTrend(ctx context.Context, req model.TrendR
 			filterConds = append(filterConds, "proto = 17")
 		case "icmp":
 			filterConds = append(filterConds, "proto = 1")
-		}
-	}
-
-	// Direction & IP filtering
-	srcCond := buildIPCondition("src_ip", req.SrcIP)
-	dstCond := buildIPCondition("dst_ip", req.DstIP)
-
-	if srcCond != "" && dstCond != "" {
-		if req.Direction == "all" {
-			filterConds = append(filterConds, fmt.Sprintf("((%s AND %s) OR (src_ip = '%s' AND dst_ip = '%s'))", srcCond, dstCond, sanitize(req.DstIP), sanitize(req.SrcIP)))
-		} else {
-			filterConds = append(filterConds, fmt.Sprintf("(%s AND %s)", srcCond, dstCond))
-		}
-	} else if srcCond != "" {
-		if req.Direction == "all" {
-			filterConds = append(filterConds, fmt.Sprintf("(%s OR %s)", srcCond, buildIPCondition("dst_ip", req.SrcIP)))
-		} else {
-			filterConds = append(filterConds, srcCond)
-		}
-	} else if dstCond != "" {
-		if req.Direction == "all" {
-			filterConds = append(filterConds, fmt.Sprintf("(%s OR %s)", dstCond, buildIPCondition("src_ip", req.DstIP)))
-		} else {
-			filterConds = append(filterConds, dstCond)
 		}
 	}
 
@@ -268,7 +337,7 @@ func (r *ClickHouseRepo) QueryTrafficTrend(ctx context.Context, req model.TrendR
 	}
 
 	startQ := time.Now()
-	rows, err := r.conn.Query(ctx, sql)
+	rows, err := r.conn.Query(ctx, sql, filterArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("trend query error: %w", err)
 	}
@@ -367,19 +436,33 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 	}
 
 	var conds []string
+	var args []interface{}
 	if useRaw {
 		conds = append(conds, fmt.Sprintf("f.first_switched >= toDateTime('%s') - INTERVAL 24 HOUR AND f.first_switched <= '%s' AND f.last_switched >= '%s'", startStr, endStr, startStr))
 	} else {
 		conds = append(conds, fmt.Sprintf("f.time_bucket >= '%s' AND f.time_bucket <= '%s'", startStr, endStr))
 	}
-	if req.ExporterIP != "" {
-		conds = append(conds, fmt.Sprintf("f.exporter_ip = '%s'", sanitize(req.ExporterIP)))
+	if strings.TrimSpace(req.ExporterIP) != "" {
+		expIP, _, err := ValidateIPOrCIDR(req.ExporterIP, false)
+		if err != nil {
+			return nil, fmt.Errorf("invalid exporter_ip: %w", err)
+		}
+		conds = append(conds, "f.exporter_ip = ?")
+		args = append(args, expIP)
 	}
-	if req.SrcIP != "" {
-		conds = append(conds, buildIPCondition("f.src_ip", req.SrcIP))
+	if strings.TrimSpace(req.SrcIP) != "" {
+		srcExpr, err := appendIPCondition("f.src_ip", req.SrcIP, &args)
+		if err != nil {
+			return nil, fmt.Errorf("invalid src_ip: %w", err)
+		}
+		conds = append(conds, srcExpr)
 	}
-	if req.DstIP != "" {
-		conds = append(conds, buildIPCondition("f.dst_ip", req.DstIP))
+	if strings.TrimSpace(req.DstIP) != "" {
+		dstExpr, err := appendIPCondition("f.dst_ip", req.DstIP, &args)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dst_ip: %w", err)
+		}
+		conds = append(conds, dstExpr)
 	}
 	if req.Direction == "inbound" {
 		conds = append(conds, "f.in_snmp > 0")
@@ -527,7 +610,7 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 	}
 
 	startQ := time.Now()
-	rows, err := r.conn.Query(ctx, sql)
+	rows, err := r.conn.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("topn query error: %w", err)
 	}
@@ -588,37 +671,17 @@ func (r *ClickHouseRepo) QuerySankey(ctx context.Context, req model.SankeyReques
 	}
 
 	conds := []string{fmt.Sprintf("%s >= '%s' AND %s <= '%s'", timeCol, startStr, timeCol, endStr)}
-	if req.ExporterIP != "" {
-		conds = append(conds, fmt.Sprintf("exporter_ip = '%s'", sanitize(req.ExporterIP)))
+	var args []interface{}
+	if err := appendDirectionalFlowIPFilters(req.ExporterIP, req.SrcIP, req.DstIP, req.Direction, &conds, &args); err != nil {
+		return nil, err
 	}
 	if req.Port > 0 {
 		conds = append(conds, fmt.Sprintf("dst_port = %d", req.Port))
 	}
-
-	srcCond := buildIPCondition("src_ip", req.SrcIP)
-	dstCond := buildIPCondition("dst_ip", req.DstIP)
-	if srcCond != "" && dstCond != "" {
-		if req.Direction == "all" {
-			conds = append(conds, fmt.Sprintf("((%s AND %s) OR (src_ip = '%s' AND dst_ip = '%s'))", srcCond, dstCond, sanitize(req.DstIP), sanitize(req.SrcIP)))
-		} else {
-			conds = append(conds, fmt.Sprintf("(%s AND %s)", srcCond, dstCond))
-		}
-	} else if srcCond != "" {
-		if req.Direction == "all" {
-			conds = append(conds, fmt.Sprintf("(%s OR %s)", srcCond, buildIPCondition("dst_ip", req.SrcIP)))
-		} else {
-			conds = append(conds, srcCond)
-		}
-	} else if dstCond != "" {
-		if req.Direction == "all" {
-			conds = append(conds, fmt.Sprintf("(%s OR %s)", dstCond, buildIPCondition("src_ip", req.DstIP)))
-		} else {
-			conds = append(conds, dstCond)
-		}
-	}
 	whereClause := strings.Join(conds, " AND ")
 
 	var sql string
+	var queryArgs []interface{}
 	if !useRaw {
 		sql = fmt.Sprintf(`
 			SELECT
@@ -641,6 +704,7 @@ func (r *ClickHouseRepo) QuerySankey(ctx context.Context, req model.SankeyReques
 			LIMIT %d
 			SETTINGS max_threads = 8
 		`, tableName, whereClause, tableName, whereClause, limit)
+		queryArgs = append(append([]interface{}{}, args...), args...)
 	} else {
 		sql = fmt.Sprintf(`
 			SELECT
@@ -655,10 +719,11 @@ func (r *ClickHouseRepo) QuerySankey(ctx context.Context, req model.SankeyReques
 			LIMIT %d
 			SETTINGS max_threads = 8
 		`, tableName, whereClause, limit)
+		queryArgs = args
 	}
 
 	startQ := time.Now()
-	rows, err := r.conn.Query(ctx, sql)
+	rows, err := r.conn.Query(ctx, sql, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("sankey query error: %w", err)
 	}
@@ -1089,13 +1154,13 @@ func (r *ClickHouseRepo) GetAllUsers(ctx context.Context) ([]model.UserConfigIte
 
 // DeleteUser removes a user by username from ntopng.system_users
 func (r *ClickHouseRepo) DeleteUser(ctx context.Context, username string) error {
-	clean := sanitize(strings.TrimSpace(username))
+	clean := strings.TrimSpace(username)
 	if clean == "" {
 		return fmt.Errorf("username cannot be empty")
 	}
-	err := r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.system_users DELETE WHERE username = '%s' SETTINGS mutations_sync = 1", clean))
+	err := r.conn.Exec(ctx, "ALTER TABLE ntopng.system_users DELETE WHERE username = ? SETTINGS mutations_sync = 1", clean)
 	if err != nil {
-		err = r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.system_users DELETE WHERE username = '%s'", clean))
+		err = r.conn.Exec(ctx, "ALTER TABLE ntopng.system_users DELETE WHERE username = ?", clean)
 	}
 	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.system_users FINAL")
 	return err
@@ -1175,8 +1240,15 @@ func (r *ClickHouseRepo) GetBusinessGroups(ctx context.Context) ([]model.Busines
 
 func (r *ClickHouseRepo) SaveBusinessGroup(ctx context.Context, bg model.BusinessGroup) error {
 	bg.CIDR = strings.TrimSpace(bg.CIDR)
-	if bg.CIDR != "" && !strings.Contains(bg.CIDR, "/") {
-		bg.CIDR = bg.CIDR + "/32"
+	if bg.CIDR != "" {
+		if !strings.Contains(bg.CIDR, "/") {
+			bg.CIDR = bg.CIDR + "/32"
+		}
+		normCIDR, _, err := ValidateIPOrCIDR(bg.CIDR, true)
+		if err != nil {
+			return err
+		}
+		bg.CIDR = normCIDR
 	}
 	if bg.GroupID == 0 {
 		var maxID uint32
@@ -1195,9 +1267,9 @@ func (r *ClickHouseRepo) SaveBusinessGroup(ctx context.Context, bg model.Busines
 }
 
 func (r *ClickHouseRepo) DeleteBusinessGroup(ctx context.Context, groupID uint32) error {
-	err := r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.business_groups DELETE WHERE group_id = %d SETTINGS mutations_sync = 1", groupID))
+	err := r.conn.Exec(ctx, "ALTER TABLE ntopng.business_groups DELETE WHERE group_id = ? SETTINGS mutations_sync = 1", groupID)
 	if err != nil {
-		err = r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.business_groups DELETE WHERE group_id = %d", groupID))
+		err = r.conn.Exec(ctx, "ALTER TABLE ntopng.business_groups DELETE WHERE group_id = ?", groupID)
 	}
 	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.business_groups FINAL")
 	return err
@@ -1218,12 +1290,14 @@ func (r *ClickHouseRepo) GetIPHosts(ctx context.Context, req model.IPHostQueryRe
 	offset := (page - 1) * pageSize
 
 	var conds []string
-	if req.Keyword != "" {
-		kw := sanitize(strings.TrimSpace(req.Keyword))
-		conds = append(conds, fmt.Sprintf("(positionCaseInsensitive(ip, '%s') > 0 OR positionCaseInsensitive(hostname, '%s') > 0 OR positionCaseInsensitive(dns_name, '%s') > 0 OR positionCaseInsensitive(description, '%s') > 0)", kw, kw, kw, kw))
+	var args []interface{}
+	if kw := strings.TrimSpace(req.Keyword); kw != "" {
+		conds = append(conds, "(positionCaseInsensitive(ip, ?) > 0 OR positionCaseInsensitive(hostname, ?) > 0 OR positionCaseInsensitive(dns_name, ?) > 0 OR positionCaseInsensitive(description, ?) > 0)")
+		args = append(args, kw, kw, kw, kw)
 	}
-	if req.Source != "" && req.Source != "all" {
-		conds = append(conds, fmt.Sprintf("source = '%s'", sanitize(req.Source)))
+	if src := strings.TrimSpace(req.Source); src != "" && src != "all" {
+		conds = append(conds, "source = ?")
+		args = append(args, src)
 	}
 
 	whereClause := ""
@@ -1234,7 +1308,7 @@ func (r *ClickHouseRepo) GetIPHosts(ctx context.Context, req model.IPHostQueryRe
 	// 1. Count query
 	countSQL := fmt.Sprintf("SELECT count() FROM ntopng.ip_hosts FINAL %s", whereClause)
 	var total uint64
-	if err := r.conn.QueryRow(ctx, countSQL).Scan(&total); err != nil {
+	if err := r.conn.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
 		log.Printf("[GetIPHosts] count error: %v", err)
 	}
 
@@ -1247,7 +1321,7 @@ func (r *ClickHouseRepo) GetIPHosts(ctx context.Context, req model.IPHostQueryRe
 		LIMIT %d OFFSET %d
 	`, whereClause, pageSize, offset)
 
-	rows, err := r.conn.Query(ctx, dataSQL)
+	rows, err := r.conn.Query(ctx, dataSQL, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query ip_hosts failed: %w", err)
 	}
@@ -1277,15 +1351,19 @@ func (r *ClickHouseRepo) GetIPHosts(ctx context.Context, req model.IPHostQueryRe
 
 // SaveIPHost creates or updates a single 32-bit host
 func (r *ClickHouseRepo) SaveIPHost(ctx context.Context, host model.IPHost) error {
-	host.IP = strings.TrimSpace(host.IP)
-	if host.IP == "" {
+	normIP, _, err := ValidateIPOrCIDR(host.IP, false)
+	if err != nil {
+		return err
+	}
+	if normIP == "" {
 		return fmt.Errorf("IP address cannot be empty")
 	}
+	host.IP = normIP
 	if host.Source == "" {
 		host.Source = "Local"
 	}
 	query := `INSERT INTO ntopng.ip_hosts (ip, hostname, dns_name, description, source, updated_at) VALUES (?, ?, ?, ?, ?, now())`
-	err := r.conn.Exec(ctx, query, host.IP, host.Hostname, host.DNSName, host.Description, host.Source)
+	err = r.conn.Exec(ctx, query, host.IP, host.Hostname, host.DNSName, host.Description, host.Source)
 	if err == nil {
 		_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.ip_hosts FINAL")
 	}
@@ -1294,13 +1372,16 @@ func (r *ClickHouseRepo) SaveIPHost(ctx context.Context, host model.IPHost) erro
 
 // DeleteIPHost deletes a 32-bit host by IP
 func (r *ClickHouseRepo) DeleteIPHost(ctx context.Context, ip string) error {
-	ip = sanitize(strings.TrimSpace(ip))
-	if ip == "" {
+	normIP, _, err := ValidateIPOrCIDR(ip, false)
+	if err != nil {
+		return err
+	}
+	if normIP == "" {
 		return fmt.Errorf("IP address cannot be empty")
 	}
-	err := r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.ip_hosts DELETE WHERE ip = '%s' SETTINGS mutations_sync = 1", ip))
+	err = r.conn.Exec(ctx, "ALTER TABLE ntopng.ip_hosts DELETE WHERE ip = ? SETTINGS mutations_sync = 1", normIP)
 	if err != nil {
-		err = r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.ip_hosts DELETE WHERE ip = '%s'", ip))
+		err = r.conn.Exec(ctx, "ALTER TABLE ntopng.ip_hosts DELETE WHERE ip = ?", normIP)
 	}
 	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.ip_hosts FINAL")
 	return err
@@ -1406,9 +1487,9 @@ func (r *ClickHouseRepo) SaveAppMapping(ctx context.Context, app model.AppMappin
 }
 
 func (r *ClickHouseRepo) DeleteAppMapping(ctx context.Context, proto uint8, port uint16) error {
-	err := r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.app_mapping DELETE WHERE proto = %d AND port = %d SETTINGS mutations_sync = 1", proto, port))
+	err := r.conn.Exec(ctx, "ALTER TABLE ntopng.app_mapping DELETE WHERE proto = ? AND port = ? SETTINGS mutations_sync = 1", proto, port)
 	if err != nil {
-		err = r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.app_mapping DELETE WHERE proto = %d AND port = %d", proto, port))
+		err = r.conn.Exec(ctx, "ALTER TABLE ntopng.app_mapping DELETE WHERE proto = ? AND port = ?", proto, port)
 	}
 	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.app_mapping FINAL")
 	return err
@@ -1445,33 +1526,47 @@ func (r *ClickHouseRepo) GetExporterDevices(ctx context.Context) ([]model.Export
 }
 
 func (r *ClickHouseRepo) SaveExporterDevice(ctx context.Context, dev model.ExporterDevice) error {
+	cleanIP, _, err := ValidateIPOrCIDR(dev.ExporterIP, false)
+	if err != nil {
+		return fmt.Errorf("invalid exporter_ip: %w", err)
+	}
+	if cleanIP == "" {
+		return fmt.Errorf("exporter_ip cannot be empty")
+	}
+	dev.ExporterIP = cleanIP
 	if dev.SNMPVersion == "" {
 		dev.SNMPVersion = "2c"
 	}
-	err := r.conn.Exec(ctx, "INSERT INTO ntopng.exporter_devices (exporter_ip, device_name, device_type, description, location, admin, snmp_community, snmp_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+	err = r.conn.Exec(ctx, "INSERT INTO ntopng.exporter_devices (exporter_ip, device_name, device_type, description, location, admin, snmp_community, snmp_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 		dev.ExporterIP, dev.DeviceName, dev.DeviceType, dev.Description, dev.Location, dev.Admin, dev.SNMPCommunity, dev.SNMPVersion)
 	if err == nil {
 		_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.exporter_devices FINAL")
 		// Clear tombstone if previously deleted
-		_ = r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.deleted_exporters DELETE WHERE exporter_ip = '%s'", sanitize(dev.ExporterIP)))
+		_ = r.conn.Exec(ctx, "ALTER TABLE ntopng.deleted_exporters DELETE WHERE exporter_ip = ?", cleanIP)
 	}
 	return err
 }
 
 func (r *ClickHouseRepo) DeleteExporterDevice(ctx context.Context, exporterIP string) error {
-	cleanIP := sanitize(exporterIP)
-	err := r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.exporter_devices DELETE WHERE exporter_ip = '%s' SETTINGS mutations_sync = 1", cleanIP))
+	cleanIP, _, err := ValidateIPOrCIDR(exporterIP, false)
 	if err != nil {
-		err = r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.exporter_devices DELETE WHERE exporter_ip = '%s'", cleanIP))
+		return fmt.Errorf("invalid exporter_ip: %w", err)
+	}
+	if cleanIP == "" {
+		return fmt.Errorf("exporter_ip cannot be empty")
+	}
+	err = r.conn.Exec(ctx, "ALTER TABLE ntopng.exporter_devices DELETE WHERE exporter_ip = ? SETTINGS mutations_sync = 1", cleanIP)
+	if err != nil {
+		err = r.conn.Exec(ctx, "ALTER TABLE ntopng.exporter_devices DELETE WHERE exporter_ip = ?", cleanIP)
 	}
 	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.exporter_devices FINAL")
 
 	// Also clean up any interface definitions for this device
-	_ = r.conn.Exec(ctx, fmt.Sprintf("ALTER TABLE ntopng.device_interfaces DELETE WHERE exporter_ip = '%s'", cleanIP))
+	_ = r.conn.Exec(ctx, "ALTER TABLE ntopng.device_interfaces DELETE WHERE exporter_ip = ?", cleanIP)
 	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.device_interfaces FINAL")
 
 	// Insert tombstone so autodiscover won't immediately resurrect this deleted exporter
-	_ = r.conn.Exec(ctx, fmt.Sprintf("INSERT INTO ntopng.deleted_exporters (exporter_ip, deleted_at) VALUES ('%s', now())", cleanIP))
+	_ = r.conn.Exec(ctx, "INSERT INTO ntopng.deleted_exporters (exporter_ip, deleted_at) VALUES (?, now())", cleanIP)
 
 	return err
 }
@@ -1507,18 +1602,24 @@ func (r *ClickHouseRepo) FindUnregisteredExporters(ctx context.Context, lookback
 }
 
 func (r *ClickHouseRepo) GetActiveInterfacesForExporter(ctx context.Context, ip string) ([]uint32, error) {
-	cleanIP := sanitize(ip)
-	query := fmt.Sprintf(`
+	cleanIP, _, err := ValidateIPOrCIDR(ip, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid exporter_ip: %w", err)
+	}
+	if cleanIP == "" {
+		return nil, fmt.Errorf("exporter_ip cannot be empty")
+	}
+	query := `
 		SELECT DISTINCT if_index 
 		FROM (
-			SELECT in_snmp AS if_index FROM ntopng.flows_raw WHERE exporter_ip = '%s' AND in_snmp > 0 AND first_switched >= now() - INTERVAL 24 HOUR
+			SELECT in_snmp AS if_index FROM ntopng.flows_raw WHERE exporter_ip = ? AND in_snmp > 0 AND first_switched >= now() - INTERVAL 24 HOUR
 			UNION ALL
-			SELECT out_snmp AS if_index FROM ntopng.flows_raw WHERE exporter_ip = '%s' AND out_snmp > 0 AND first_switched >= now() - INTERVAL 24 HOUR
+			SELECT out_snmp AS if_index FROM ntopng.flows_raw WHERE exporter_ip = ? AND out_snmp > 0 AND first_switched >= now() - INTERVAL 24 HOUR
 		)
 		ORDER BY if_index ASC
-	`, cleanIP, cleanIP)
+	`
 
-	rows, err := r.conn.Query(ctx, query)
+	rows, err := r.conn.Query(ctx, query, cleanIP, cleanIP)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query active interfaces for exporter: %w", err)
 	}
@@ -1904,10 +2005,16 @@ func (r *ClickHouseRepo) QueryInterfaceSessions(ctx context.Context, req model.S
 	}
 
 	var conds []string
+	var args []interface{}
 	conds = append(conds, fmt.Sprintf("first_switched >= toDateTime('%s') - INTERVAL 24 HOUR AND first_switched <= '%s' AND last_switched >= '%s'", startStr, endStr, startStr))
 
-	if req.ExporterIP != "" {
-		conds = append(conds, fmt.Sprintf("exporter_ip = '%s'", sanitize(req.ExporterIP)))
+	// Session directional matching: when both src and dst are provided, match both directions seamlessly.
+	sessionDir := "single"
+	if strings.TrimSpace(req.SrcIP) != "" && strings.TrimSpace(req.DstIP) != "" {
+		sessionDir = "all"
+	}
+	if err := appendDirectionalFlowIPFilters(req.ExporterIP, req.SrcIP, req.DstIP, sessionDir, &conds, &args); err != nil {
+		return nil, err
 	}
 
 	if req.IfIndex > 0 {
@@ -1919,16 +2026,6 @@ func (r *ClickHouseRepo) QueryInterfaceSessions(ctx context.Context, req model.S
 		default:
 			conds = append(conds, fmt.Sprintf("(in_snmp = %d OR out_snmp = %d)", req.IfIndex, req.IfIndex))
 		}
-	}
-
-	srcCond := buildIPCondition("src_ip", req.SrcIP)
-	dstCond := buildIPCondition("dst_ip", req.DstIP)
-	if srcCond != "" && dstCond != "" {
-		conds = append(conds, fmt.Sprintf("((%s AND %s) OR (src_ip = '%s' AND dst_ip = '%s'))", srcCond, dstCond, sanitize(req.DstIP), sanitize(req.SrcIP)))
-	} else if srcCond != "" {
-		conds = append(conds, srcCond)
-	} else if dstCond != "" {
-		conds = append(conds, dstCond)
 	}
 
 	if req.Port > 0 {
@@ -1990,7 +2087,7 @@ func (r *ClickHouseRepo) QueryInterfaceSessions(ctx context.Context, req model.S
 	`, whereClause, limit, offset)
 
 	startQ := time.Now()
-	rows, err := r.conn.Query(ctx, sql)
+	rows, err := r.conn.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("session query error: %w", err)
 	}

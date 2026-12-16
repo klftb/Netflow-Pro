@@ -11,6 +11,7 @@ import (
 	"flow-analytics-backend/internal/alert"
 	"flow-analytics-backend/internal/auth"
 	"flow-analytics-backend/internal/librenms"
+	"flow-analytics-backend/internal/middleware"
 	"flow-analytics-backend/internal/model"
 	"flow-analytics-backend/internal/netbox"
 	"flow-analytics-backend/internal/repository"
@@ -57,73 +58,105 @@ func NewConfigController(
 	}
 }
 
+// SecretMask is returned instead of plaintext tokens/passwords in API settings responses.
+const SecretMask = "********"
+
+// MaskSecret masks non-empty credentials while keeping empty fields empty.
+func MaskSecret(val string) string {
+	if strings.TrimSpace(val) == "" {
+		return ""
+	}
+	return SecretMask
+}
+
+func resolveSecretForSave(incoming, existing string) string {
+	if incoming == SecretMask {
+		return existing
+	}
+	return incoming
+}
+
+func resolveSecretForTest(incomingURL, savedURL, incomingSecret, savedSecret string) (string, error) {
+	if incomingSecret != "" && incomingSecret != SecretMask {
+		return incomingSecret, nil
+	}
+	normIn := strings.TrimRight(strings.TrimSpace(incomingURL), "/")
+	normSaved := strings.TrimRight(strings.TrimSpace(savedURL), "/")
+	if normIn != "" && normSaved != "" && !strings.EqualFold(normIn, normSaved) && incomingSecret == SecretMask {
+		return "", fmt.Errorf("修改目标地址时请重新输入凭据，禁止将已保存密钥探测至新地址")
+	}
+	return savedSecret, nil
+}
+
 func (c *ConfigController) RegisterRoutes(r *gin.Engine) {
+	adminOnly := middleware.RequireAdmin()
+
 	cfg := r.Group("/api/v1/config")
 	{
 		// 1. Business Groups & Subnets
 		cfg.GET("/business-groups", c.GetBusinessGroups)
 		cfg.GET("/subnets-summary", c.GetSubnetsSummary)
-		cfg.POST("/business-groups", c.SaveBusinessGroup)
-		cfg.DELETE("/business-groups/:id", c.DeleteBusinessGroup)
+		cfg.POST("/business-groups", adminOnly, c.SaveBusinessGroup)
+		cfg.DELETE("/business-groups/:id", adminOnly, c.DeleteBusinessGroup)
 
 		// 1b. 32-bit IP Hosts Maintenance (Netbox / Local)
 		cfg.GET("/ip-hosts", c.GetIPHosts)
-		cfg.POST("/ip-hosts", c.SaveIPHost)
-		cfg.DELETE("/ip-hosts/:ip", c.DeleteIPHost)
+		cfg.POST("/ip-hosts", adminOnly, c.SaveIPHost)
+		cfg.DELETE("/ip-hosts/:ip", adminOnly, c.DeleteIPHost)
 
 		// 1c. NetBox Sync
 		cfg.GET("/netbox/sync/status", c.GetNetboxSyncStatus)
-		cfg.POST("/netbox/sync/now", c.TriggerNetboxSync)
+		cfg.POST("/netbox/sync/now", adminOnly, c.TriggerNetboxSync)
 
 		// 2. App & Port Mappings
 		cfg.GET("/app-mappings", c.GetAppMappings)
-		cfg.POST("/app-mappings", c.SaveAppMapping)
-		cfg.DELETE("/app-mappings/:proto/:port", c.DeleteAppMapping)
+		cfg.POST("/app-mappings", adminOnly, c.SaveAppMapping)
+		cfg.DELETE("/app-mappings/:proto/:port", adminOnly, c.DeleteAppMapping)
 
 		// 3. Exporter Devices
 		cfg.GET("/exporters", c.GetExporters)
-		cfg.POST("/exporters", c.SaveExporter)
-		cfg.DELETE("/exporters/:ip", c.DeleteExporter)
-		cfg.POST("/exporters/snmp-probe", c.ProbeSNMPDeviceName)
+		cfg.POST("/exporters", adminOnly, c.SaveExporter)
+		cfg.DELETE("/exporters/:ip", adminOnly, c.DeleteExporter)
+		cfg.POST("/exporters/snmp-probe", adminOnly, c.ProbeSNMPDeviceName)
 		cfg.GET("/exporters/:ip/interfaces", c.GetDeviceInterfaces)
-		cfg.POST("/exporters/interfaces", c.SaveDeviceInterface)
-		cfg.POST("/exporters/snmp-interfaces", c.SnmpWalkInterfaces)
-		cfg.POST("/exporters/snmp-sync-all", c.SnmpSyncAllExporters)
+		cfg.POST("/exporters/interfaces", adminOnly, c.SaveDeviceInterface)
+		cfg.POST("/exporters/snmp-interfaces", adminOnly, c.SnmpWalkInterfaces)
+		cfg.POST("/exporters/snmp-sync-all", adminOnly, c.SnmpSyncAllExporters)
 
 		// 4. Alert Thresholds & System Info
 		cfg.GET("/system-info", c.GetSystemInfo)
-		cfg.POST("/alert-thresholds", c.SaveAlertThresholds)
+		cfg.POST("/alert-thresholds", adminOnly, c.SaveAlertThresholds)
 
 		// 5. LibreNMS Integration & Auto-Discovery
 		cfg.GET("/librenms/status", c.GetLibreNMSStatus)
-		cfg.POST("/librenms/sync-all", c.SyncAllFromLibreNMS)
-		cfg.POST("/librenms/sync-device/:ip", c.SyncDeviceFromLibreNMS)
+		cfg.POST("/librenms/sync-all", adminOnly, c.SyncAllFromLibreNMS)
+		cfg.POST("/librenms/sync-device/:ip", adminOnly, c.SyncDeviceFromLibreNMS)
 
 		// 6. Third-party API Integrations (LibreNMS, NetBox & LDAP)
-		cfg.GET("/api-settings", c.GetApiSettings)
-		cfg.POST("/api-settings", c.SaveApiSettings)
-		cfg.POST("/librenms/test", c.TestLibreNMS)
-		cfg.POST("/netbox/test", c.TestNetBox)
-		cfg.POST("/ldap/test", c.TestLDAP)
+		cfg.GET("/api-settings", adminOnly, c.GetApiSettings)
+		cfg.POST("/api-settings", adminOnly, c.SaveApiSettings)
+		cfg.POST("/librenms/test", adminOnly, c.TestLibreNMS)
+		cfg.POST("/netbox/test", adminOnly, c.TestNetBox)
+		cfg.POST("/ldap/test", adminOnly, c.TestLDAP)
 
 		// 7. Core Services & System Health Inspection
 		cfg.GET("/system/services", c.GetServicesStatus)
-		cfg.POST("/system/services/restart", c.RestartService)
-		cfg.POST("/system/inspect", c.RunSystemInspection)
+		cfg.POST("/system/services/restart", adminOnly, c.RestartService)
+		cfg.POST("/system/inspect", adminOnly, c.RunSystemInspection)
 
 		// 8. Account Management & Unified Config Export/Import
-		cfg.GET("/users", c.GetUsers)
-		cfg.POST("/users", c.SaveUserAccount)
-		cfg.DELETE("/users/:username", c.DeleteUserAccount)
-		cfg.GET("/export", c.ExportConfigBundle)
-		cfg.POST("/import", c.ImportConfigBundle)
+		cfg.GET("/users", adminOnly, c.GetUsers)
+		cfg.POST("/users", adminOnly, c.SaveUserAccount)
+		cfg.DELETE("/users/:username", adminOnly, c.DeleteUserAccount)
+		cfg.GET("/export", adminOnly, c.ExportConfigBundle)
+		cfg.POST("/import", adminOnly, c.ImportConfigBundle)
 	}
 
 	sys := r.Group("/api/v1/system")
 	{
 		sys.GET("/services", c.GetServicesStatus)
-		sys.POST("/services/restart", c.RestartService)
-		sys.POST("/inspect", c.RunSystemInspection)
+		sys.POST("/services/restart", adminOnly, c.RestartService)
+		sys.POST("/inspect", adminOnly, c.RunSystemInspection)
 	}
 }
 
@@ -470,24 +503,49 @@ func (c *ConfigController) SyncDeviceFromLibreNMS(ctx *gin.Context) {
 
 // 7. Third-Party API Settings Handlers
 func (c *ConfigController) GetApiSettings(ctx *gin.Context) {
-	configs, err := c.repo.GetSystemConfigs(ctx.Request.Context())
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5001, Message: err.Error()})
-		return
+	configs := map[string]string{}
+	if c.repo != nil {
+		loaded, err := c.repo.GetSystemConfigs(ctx.Request.Context())
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5001, Message: err.Error()})
+			return
+		}
+		configs = loaded
+	} else {
+		if c.libreClient != nil {
+			u, t := c.libreClient.GetConfig()
+			configs["librenms_url"] = u
+			configs["librenms_token"] = t
+		}
+		if c.netboxClient != nil {
+			u, t := c.netboxClient.GetConfig()
+			configs["netbox_url"] = u
+			configs["netbox_token"] = t
+		}
+		if c.ldapClient != nil {
+			l := c.ldapClient.GetConfig()
+			configs["ldap_enabled"] = strconv.FormatBool(l.Enabled)
+			configs["ldap_url"] = l.URL
+			configs["ldap_base_dn"] = l.BaseDN
+			configs["ldap_bind_dn"] = l.BindDN
+			configs["ldap_bind_password"] = l.BindPassword
+			configs["ldap_user_filter"] = l.UserFilter
+			configs["ldap_default_role"] = l.DefaultRole
+		}
 	}
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
 		Code:    0,
 		Message: "success",
 		Data: model.ApiSettings{
 			LibreNMSURL:      configs["librenms_url"],
-			LibreNMSToken:    configs["librenms_token"],
+			LibreNMSToken:    MaskSecret(configs["librenms_token"]),
 			NetBoxURL:        configs["netbox_url"],
-			NetBoxToken:      configs["netbox_token"],
+			NetBoxToken:      MaskSecret(configs["netbox_token"]),
 			LdapEnabled:      configs["ldap_enabled"] == "true",
 			LdapURL:          configs["ldap_url"],
 			LdapBaseDN:       configs["ldap_base_dn"],
 			LdapBindDN:       configs["ldap_bind_dn"],
-			LdapBindPassword: configs["ldap_bind_password"],
+			LdapBindPassword: MaskSecret(configs["ldap_bind_password"]),
 			LdapUserFilter:   configs["ldap_user_filter"],
 			LdapDefaultRole:  configs["ldap_default_role"],
 		},
@@ -501,31 +559,53 @@ func (c *ConfigController) SaveApiSettings(ctx *gin.Context) {
 		return
 	}
 
+	existing := map[string]string{}
+	if c.repo != nil {
+		if cur, err := c.repo.GetSystemConfigs(ctx.Request.Context()); err == nil && cur != nil {
+			existing = cur
+		}
+	}
+	if existing["librenms_token"] == "" && c.libreClient != nil {
+		_, existing["librenms_token"] = c.libreClient.GetConfig()
+	}
+	if existing["netbox_token"] == "" && c.netboxClient != nil {
+		_, existing["netbox_token"] = c.netboxClient.GetConfig()
+	}
+	if existing["ldap_bind_password"] == "" && c.ldapClient != nil {
+		existing["ldap_bind_password"] = c.ldapClient.GetConfig().BindPassword
+	}
+
+	resolvedLibreToken := resolveSecretForSave(strings.TrimSpace(req.LibreNMSToken), existing["librenms_token"])
+	resolvedNetboxToken := resolveSecretForSave(strings.TrimSpace(req.NetBoxToken), existing["netbox_token"])
+	resolvedLdapPass := resolveSecretForSave(req.LdapBindPassword, existing["ldap_bind_password"])
+
 	configs := map[string]string{
 		"librenms_url":       strings.TrimSpace(req.LibreNMSURL),
-		"librenms_token":     strings.TrimSpace(req.LibreNMSToken),
+		"librenms_token":     resolvedLibreToken,
 		"netbox_url":         strings.TrimSpace(req.NetBoxURL),
-		"netbox_token":       strings.TrimSpace(req.NetBoxToken),
+		"netbox_token":       resolvedNetboxToken,
 		"ldap_enabled":       strconv.FormatBool(req.LdapEnabled),
 		"ldap_url":           strings.TrimSpace(req.LdapURL),
 		"ldap_base_dn":       strings.TrimSpace(req.LdapBaseDN),
 		"ldap_bind_dn":       strings.TrimSpace(req.LdapBindDN),
-		"ldap_bind_password": req.LdapBindPassword,
+		"ldap_bind_password": resolvedLdapPass,
 		"ldap_user_filter":   strings.TrimSpace(req.LdapUserFilter),
 		"ldap_default_role":  strings.TrimSpace(req.LdapDefaultRole),
 	}
 
-	if err := c.repo.SaveSystemConfigs(ctx.Request.Context(), configs); err != nil {
-		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "保存配置失败: " + err.Error()})
-		return
+	if c.repo != nil {
+		if err := c.repo.SaveSystemConfigs(ctx.Request.Context(), configs); err != nil {
+			ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "保存配置失败: " + err.Error()})
+			return
+		}
 	}
 
 	// Hot reload in-memory clients immediately
 	if c.libreClient != nil && req.LibreNMSURL != "" {
-		c.libreClient.UpdateConfig(req.LibreNMSURL, req.LibreNMSToken)
+		c.libreClient.UpdateConfig(req.LibreNMSURL, resolvedLibreToken)
 	}
 	if c.netboxClient != nil && req.NetBoxURL != "" {
-		c.netboxClient.UpdateConfig(req.NetBoxURL, req.NetBoxToken)
+		c.netboxClient.UpdateConfig(req.NetBoxURL, resolvedNetboxToken)
 	}
 	if c.ldapClient != nil {
 		c.ldapClient.UpdateConfig(&model.LdapSettings{
@@ -533,16 +613,21 @@ func (c *ConfigController) SaveApiSettings(ctx *gin.Context) {
 			URL:          req.LdapURL,
 			BaseDN:       req.LdapBaseDN,
 			BindDN:       req.LdapBindDN,
-			BindPassword: req.LdapBindPassword,
+			BindPassword: resolvedLdapPass,
 			UserFilter:   req.LdapUserFilter,
 			DefaultRole:  req.LdapDefaultRole,
 		})
 	}
 
+	maskedResp := req
+	maskedResp.LibreNMSToken = MaskSecret(resolvedLibreToken)
+	maskedResp.NetBoxToken = MaskSecret(resolvedNetboxToken)
+	maskedResp.LdapBindPassword = MaskSecret(resolvedLdapPass)
+
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
 		Code:    0,
 		Message: "第三方 API 与域认证配置已成功保存并即时生效",
-		Data:    req,
+		Data:    maskedResp,
 	})
 }
 
@@ -554,8 +639,23 @@ func (c *ConfigController) TestLibreNMS(ctx *gin.Context) {
 	_ = ctx.ShouldBindJSON(&req)
 
 	client := c.libreClient
-	if req.URL != "" && req.Token != "" {
-		client = librenms.NewClient(req.URL, req.Token)
+	if req.URL != "" || req.Token != "" {
+		var savedURL, savedToken string
+		if c.libreClient != nil {
+			savedURL, savedToken = c.libreClient.GetConfig()
+		}
+		resolvedToken, err := resolveSecretForTest(req.URL, savedURL, strings.TrimSpace(req.Token), savedToken)
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4003, Message: err.Error()})
+			return
+		}
+		targetURL := strings.TrimSpace(req.URL)
+		if targetURL == "" {
+			targetURL = savedURL
+		}
+		if targetURL != "" {
+			client = librenms.NewClient(targetURL, resolvedToken)
+		}
 	}
 	if client == nil {
 		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4001, Message: "LibreNMS 未配置"})
@@ -590,8 +690,23 @@ func (c *ConfigController) TestNetBox(ctx *gin.Context) {
 	_ = ctx.ShouldBindJSON(&req)
 
 	client := c.netboxClient
-	if req.URL != "" && req.Token != "" {
-		client = netbox.NewClient(req.URL, req.Token)
+	if req.URL != "" || req.Token != "" {
+		var savedURL, savedToken string
+		if c.netboxClient != nil {
+			savedURL, savedToken = c.netboxClient.GetConfig()
+		}
+		resolvedToken, err := resolveSecretForTest(req.URL, savedURL, strings.TrimSpace(req.Token), savedToken)
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4003, Message: err.Error()})
+			return
+		}
+		targetURL := strings.TrimSpace(req.URL)
+		if targetURL == "" {
+			targetURL = savedURL
+		}
+		if targetURL != "" {
+			client = netbox.NewClient(targetURL, resolvedToken)
+		}
 	}
 	if client == nil {
 		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4001, Message: "NetBox 未配置"})
@@ -624,14 +739,25 @@ func (c *ConfigController) TestLDAP(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4001, Message: "参数错误: " + err.Error()})
 		return
 	}
-	if req.URL == "" && c.ldapClient != nil {
+	var savedURL, savedBindPass string
+	if c.ldapClient != nil {
 		cur := c.ldapClient.GetConfig()
-		req.URL = cur.URL
-		req.BaseDN = cur.BaseDN
-		req.BindDN = cur.BindDN
-		req.BindPassword = cur.BindPassword
-		req.UserFilter = cur.UserFilter
+		savedURL = cur.URL
+		savedBindPass = cur.BindPassword
+		if req.URL == "" {
+			req.URL = cur.URL
+			req.BaseDN = cur.BaseDN
+			req.BindDN = cur.BindDN
+			req.UserFilter = cur.UserFilter
+		}
 	}
+	resolvedPass, err := resolveSecretForTest(req.URL, savedURL, req.BindPassword, savedBindPass)
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4003, Message: err.Error()})
+		return
+	}
+	req.BindPassword = resolvedPass
+
 	if req.URL == "" {
 		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4002, Message: "LDAP 服务器 URL 不能为空"})
 		return
@@ -923,7 +1049,7 @@ func (c *ConfigController) ExportConfigBundle(ctx *gin.Context) {
 	}
 
 	bundle := model.ConfigBundle{
-		Version:    "1.3",
+		Version:    "1.4",
 		ExportedAt: time.Now().Format("2006-01-02 15:04:05"),
 	}
 

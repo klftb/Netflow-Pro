@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo -e "${CYAN}==================================================================${NC}"
 echo -e "${CYAN}   NetFlow Pro 流量智能分析平台 - Rocky Linux 8.10 一键部署向导   ${NC}"
-echo -e "${CYAN}   版本: v1.3 发布版 | 构建日期: 2026-09-24 | 支持长连接平摊算法  ${NC}"
+echo -e "${CYAN}   版本: v1.4 正式发布版 | 发布日期: 2026-12-16 | 全栈安全合规与性能调优 ${NC}"
 echo -e "${CYAN}==================================================================${NC}"
 
 # 1. 检查是否为 root 用户
@@ -107,11 +107,11 @@ EOF
     dnf install -y clickhouse-server clickhouse-client clickhouse-common-static
 fi
 
-# 开启全网段本地 0.0.0.0 监听 (纯 IPv4，避免 IPv6 禁用环境下的冲突)
+# 仅监听本机回环 127.0.0.1 (防止 ClickHouse 8123/9000 未授权对外暴露)
 mkdir -p /etc/clickhouse-server/config.d
 cat << 'EOF' > /etc/clickhouse-server/config.d/listen.xml
 <clickhouse>
-    <listen_host>0.0.0.0</listen_host>
+    <listen_host replace="replace">127.0.0.1</listen_host>
 </clickhouse>
 EOF
 
@@ -250,11 +250,13 @@ if [ -d "${SCRIPT_DIR}/backend" ] && [ -f "${SCRIPT_DIR}/backend/cmd/server/main
     fi
     (
         cd "${SCRIPT_DIR}/backend"
-        export GOPROXY="https://goproxy.cn,https://goproxy.io,direct"
+        export GOPROXY="https://goproxy.cn,https://proxy.golang.org,direct"
         export GOSUMDB="sum.golang.google.cn"
         export GOTOOLCHAIN="auto"
+        go mod tidy
+        go test ./cmd/server ./internal/auth ./internal/controller ./internal/repository
         CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "${SCRIPT_DIR}/bin/flow-server" ./cmd/server
-    ) && echo -e "${GREEN}[+] 后端纯静态二进制 flow-server 本地编译成功！${NC}" || echo -e "${YELLOW}[!] 源码编译未完成，将使用安装包预置二进制${NC}"
+    ) && echo -e "${GREEN}[+] 后端纯静态二进制 flow-server 安全校验与编译成功！${NC}" || echo -e "${YELLOW}[!] 源码编译未完成，将使用安装包预置二进制${NC}"
 fi
 
 if [ -f "${SCRIPT_DIR}/bin/flow-server" ]; then
@@ -269,6 +271,11 @@ fi
 if [ -f "${SCRIPT_DIR}/config/default_test_config.json" ]; then
     cp -f "${SCRIPT_DIR}/config/default_test_config.json" /opt/flow-backend/config/default_test_config.json
     echo -e "${GREEN}[+] 已生成默认测试配置文件: /opt/flow-backend/config/default_test_config.json${NC}"
+fi
+
+if [ -f "${SCRIPT_DIR}/nginx/netflow-pro.conf" ]; then
+    mkdir -p /opt/flow-backend/nginx
+    cp -f "${SCRIPT_DIR}/nginx/netflow-pro.conf" /opt/flow-backend/nginx/netflow-pro.conf
 fi
 
 if [ -f "${SCRIPT_DIR}/systemd/flow-backend.service" ]; then
@@ -289,14 +296,15 @@ fi
 # 9. 配置防火墙端口 (Firewalld)
 echo -e "\n${BLUE}[Step 7/8] 配置防火墙端口策略 (Firewalld)...${NC}"
 if systemctl is-active --quiet firewalld; then
-    firewall-cmd --permanent --add-port=8080/tcp # Web & API
+    firewall-cmd --permanent --add-port=8080/tcp # Web & API (如前置 Nginx 443 反代，建议改放行 https 并收回 8080)
     firewall-cmd --permanent --add-port=2055/udp # NetFlow / IPFIX
     firewall-cmd --permanent --add-port=6343/udp # sFlow
-    firewall-cmd --permanent --add-port=9000/tcp # ClickHouse Native
-    firewall-cmd --permanent --add-port=8123/tcp # ClickHouse HTTP
-    firewall-cmd --permanent --add-port=9092/tcp # Kafka
+    # 9000/8123/9092 仅本机回环通信，严禁对外暴露
+    firewall-cmd --permanent --remove-port=9000/tcp 2>/dev/null || true
+    firewall-cmd --permanent --remove-port=8123/tcp 2>/dev/null || true
+    firewall-cmd --permanent --remove-port=9092/tcp 2>/dev/null || true
     firewall-cmd --reload
-    echo -e "${GREEN}[+] 防火墙策略已放行 8080(Web), 2055(NetFlow UDP), 8123(HTTP), 9000(CH), 9092(Kafka)${NC}"
+    echo -e "${GREEN}[+] 防火墙策略已放行 8080(Web), 2055(NetFlow UDP), 6343(sFlow) 并确保 8123/9000/9092 不对外暴露${NC}"
 else
     echo -e "${YELLOW}[*] firewalld 未运行，跳过防火墙规则追加${NC}"
 fi
@@ -313,9 +321,11 @@ echo -e "${GREEN}      🎉 恭喜！NetFlow Pro 流量智能分析平台已在 
 echo -e "${GREEN}==================================================================${NC}"
 echo -e "平台访问地址: ${CYAN}http://${LOCAL_IP}:8080${NC}"
 echo -e "默认登录账号: ${YELLOW}admin${NC}"
-echo -e "默认登录密码: ${YELLOW}admin${NC}"
+echo -e "默认登录密码: ${YELLOW}admin${NC}  ${RED}(请登录后立即修改默认密码！)${NC}"
 echo -e "默认测试配置: ${CYAN}/opt/flow-backend/config/default_test_config.json${NC}"
 echo -e "  (可在 Web 界面【设置 -> 账号管理与配置导入导出】一键载入或上传导入)"
+echo -e "HTTPS 反代模板: ${CYAN}/opt/flow-backend/nginx/netflow-pro.conf${NC}"
+echo -e "安全隔离基线: ${GREEN}ClickHouse (8123/9000) 与 Kafka (9092) 已收敛至 127.0.0.1 本机监听${NC}"
 echo -e "\n核心基础服务状态:"
 echo -e "  - flow-backend:      $(systemctl is-active flow-backend.service)"
 echo -e "  - clickhouse-server: $(systemctl is-active clickhouse-server.service)"

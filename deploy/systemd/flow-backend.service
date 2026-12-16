@@ -8,6 +8,11 @@ StartLimitIntervalSec=0
 Type=simple
 User=root
 WorkingDirectory=/opt/flow-backend
+# 建议显式注入强随机 JWT_SECRET（未设置时服务将自动生成并持久化到 /opt/flow-backend/config/.jwt_secret）
+# Environment="JWT_SECRET=replace-with-at-least-32-chars-random-secret"
+# 若前置 Nginx 443 HTTPS 反向代理，可解开下面两行收敛为仅本机回环监听并限制跨域源：
+# Environment="LISTEN_HOST=127.0.0.1"
+# Environment="CORS_ALLOWED_ORIGINS=https://netflow.example.com"
 ExecStart=/opt/flow-backend/bin/flow-server -port 8080 -ch-addr 127.0.0.1:9000
 Restart=always
 RestartSec=5
