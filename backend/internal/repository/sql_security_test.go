@@ -1,6 +1,11 @@
 package repository
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"flow-analytics-backend/internal/model"
+)
 
 func TestValidateIPOrCIDR(t *testing.T) {
 	validCases := []struct {
@@ -64,5 +69,166 @@ func TestAppendDirectionalFlowIPFilters(t *testing.T) {
 	var badArgs []interface{}
 	if err := appendDirectionalFlowIPFilters("192.0.2.1\\'", "", "", "all", &badConds, &badArgs); err == nil {
 		t.Fatal("expected SQL injection exporter_ip payload to be rejected")
+	}
+}
+
+func TestBuildInternalAndIgnorePredicates(t *testing.T) {
+	pred := buildInternalIPPredicate("src_ip", []string{
+		"10.3.11.0/24",
+		"172.16.5.0/24",
+		"192.168.1.0/24",
+		"100.64.10.0/24",
+		"203.0.113.0/24",
+		"203.0.113.128/25",
+		"invalid-cidr'; DROP TABLE",
+		"2001:db8::/32",
+	})
+	if pred == "" {
+		t.Fatal("expected non-empty internal IP predicate")
+	}
+	if !containsAll(pred, []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "203.0.113.0/24"}) {
+		t.Fatalf("missing expected CIDRs in predicate: %s", pred)
+	}
+	if containsAny(pred, []string{"10.3.11.0/24", "172.16.5.0/24", "192.168.1.0/24", "100.64.10.0/24", "203.0.113.128/25"}) {
+		t.Fatalf("redundant covered subnets should be collapsed out of predicate: %s", pred)
+	}
+	if containsAny(pred, []string{"DROP TABLE", "invalid-cidr", "2001:db8"}) {
+		t.Fatalf("unexpected invalid/IPv6 CIDR in IPv4 predicate: %s", pred)
+	}
+
+	ignore := buildIgnoreIPPredicate("src_ip", "10.3.10.50, 10.3.251.0/24, bad';--")
+	if !containsAll(ignore, []string{"src_ip = '10.3.10.50'", "isIPAddressInRange(src_ip, '10.3.251.0/24')"}) {
+		t.Fatalf("unexpected ignore predicate: %s", ignore)
+	}
+	if containsAny(ignore, []string{"bad", "--"}) {
+		t.Fatalf("SQLi payload leaked into ignore predicate: %s", ignore)
+	}
+}
+
+func TestIPResolverIsInternalAndDetail(t *testing.T) {
+	res := NewIPResolver()
+	res.netboxMap["10.40.6.86"] = "build-srv01"
+	if !res.IsInternalIP("10.40.6.86") {
+		t.Fatal("expected 10.40.6.86 to be internal")
+	}
+	if res.IsInternalIP("172.1.10.5") {
+		t.Fatal("172.1.10.5 is NOT RFC1918 and must not be marked internal")
+	}
+	if !res.IsInternalIP("172.16.5.4") {
+		t.Fatal("expected 172.16.5.4 to be internal RFC1918")
+	}
+	_, hn, src, _, _ := res.ResolveDetail("10.40.6.86")
+	if hn != "build-srv01" || src != "Netbox" {
+		t.Fatalf("unexpected ResolveDetail: hn=%q src=%q", hn, src)
+	}
+}
+
+func TestPadTrendPoints(t *testing.T) {
+	loc := time.Local
+	start := time.Date(2026, 12, 18, 14, 0, 0, 0, loc)
+	end := time.Date(2026, 12, 18, 14, 4, 0, 0, loc)
+	pts := []model.TrendPoint{
+		{Timestamp: "2026-12-18 14:01:00", RxBps: 8000, TxBps: 2000, TotalBps: 10000},
+		{Timestamp: "2026-12-18 14:03:00", RxBps: 4000, TxBps: 1000, TotalBps: 5000},
+	}
+	filled := padTrendPoints(pts, start, end, 60)
+	if len(filled) != 5 {
+		t.Fatalf("expected 5 filled buckets (14:00..14:04), got %d: %+v", len(filled), filled)
+	}
+	if filled[0].TotalBps != 0 || filled[2].TotalBps != 0 || filled[4].TotalBps != 0 {
+		t.Fatalf("expected zero-filled idle buckets, got %+v", filled)
+	}
+	if filled[1].RxBps != 8000 || filled[3].RxBps != 4000 {
+		t.Fatalf("expected preserved real points, got %+v", filled)
+	}
+}
+
+func TestBuildSessionOrderClause_Whitelist(t *testing.T) {
+	if got := buildSessionOrderClause("duration", "asc"); got != "(toUnixTimestamp(last_switched) - toUnixTimestamp(first_switched)) ASC" {
+		t.Fatalf("unexpected duration asc order clause: %q", got)
+	}
+	if got := buildSessionOrderClause("bytes; DROP TABLE flows_raw", "desc"); got != "bytes DESC" {
+		t.Fatalf("SQLi payload in sort_by was not neutralized: %q", got)
+	}
+	if got := buildSessionOrderClause("pkts", "DESC"); got != "pkts DESC" {
+		t.Fatalf("unexpected pkts order clause: %q", got)
+	}
+}
+
+func TestBuildAppFilterCondition_DynamicAppMapping(t *testing.T) {
+	apps := []model.AppMappingItem{
+		{Proto: 6, Port: 443, AppName: "HTTPS", Category: "Web / Encrypted"},
+		{Proto: 6, Port: 9443, AppName: "GitLab-Custom", Category: "DevOps"},
+	}
+	cond := buildAppFilterCondition("GitLab-Custom", apps)
+	if cond != "((proto = 6 AND (dst_port = 9443 OR src_port = 9443)))" {
+		t.Fatalf("unexpected dynamic app filter clause: %q", cond)
+	}
+	webCond := buildAppFilterCondition("web", apps)
+	if !containsAll(webCond, []string{"proto = 6", "443"}) {
+		t.Fatalf("expected web alias to match app_mapping HTTPS: %q", webCond)
+	}
+}
+
+func TestTrendSQL_NoPrefix172(t *testing.T) {
+	sql := buildTrendQuerySQL(true, "2026-12-18 10:00:00", "2026-12-18 11:00:00", 60, model.TrendRequest{}, nil, []string{"172.16.0.0/12", "198.51.100.0/24"})
+	if containsAny(sql, []string{"startsWith(dst_ip, '172.')", "startsWith(src_ip, '172.')"}) {
+		t.Fatalf("trend SQL still uses unsafe startsWith('172.'): %s", sql)
+	}
+	if !containsAll(sql, []string{"isIPAddressInRange(dst_ip, '172.16.0.0/12')", "isIPAddressInRange(src_ip, '198.51.100.0/24')"}) {
+		t.Fatalf("trend SQL missing CIDR range checks: %s", sql)
+	}
+}
+
+func containsAll(s string, subs []string) bool {
+	for _, sub := range subs {
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func containsAny(s string, subs []string) bool {
+	for _, sub := range subs {
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestAggregateSubnetsByIPStats(t *testing.T) {
+	groups := []model.BusinessGroup{
+		{GroupID: 1, GroupName: "CQIDC-Server", CIDR: "10.36.6.0/24", Department: "CQIDC_DC", Source: "Netbox", Site: "CQIDC", Role: "CQIDC_DC"},
+		{GroupID: 2, GroupName: "Office", CIDR: "10.3.11.0/24", Department: "IT", Source: "Local"},
+	}
+	stats := []ipTrafficStat{
+		{ip: "10.36.6.13", bytes: 1000, flows: 5},
+		{ip: "10.36.6.20", bytes: 3000, flows: 10},
+		{ip: "10.3.11.44", bytes: 4000, flows: 20},
+		{ip: "8.8.8.8", bytes: 9999, flows: 99},
+	}
+	out := aggregateSubnetsByIPStats(groups, stats)
+	if len(out) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(out))
+	}
+	if out[0].Source != "Netbox" || out[0].Site != "CQIDC" || out[0].Role != "CQIDC_DC" {
+		t.Fatalf("missing source/site/role metadata: %+v", out[0])
+	}
+	if out[0].Bytes != 4000 || out[0].ActiveIPCount != 2 || out[0].Percentage != 50.0 {
+		t.Fatalf("unexpected group 0 aggregation: %+v", out[0])
+	}
+	if out[1].Bytes != 4000 || out[1].ActiveIPCount != 1 || out[1].Percentage != 50.0 {
+		t.Fatalf("unexpected group 1 aggregation: %+v", out[1])
 	}
 }

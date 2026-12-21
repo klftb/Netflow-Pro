@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -28,10 +30,15 @@ type ConfigController struct {
 	libreClient  *librenms.Client
 	netboxClient *netbox.Client
 	ldapClient   *auth.LDAPClient
-	syncer       *syncer.AutoDiscoverSyncer
-	netboxSyncer *syncer.NetboxSyncer
-	resolver     *repository.IPResolver
-	sysMgr       *system.Manager
+	syncer        *syncer.AutoDiscoverSyncer
+	overviewCache *syncer.DeviceOverviewCache
+	netboxSyncer  *syncer.NetboxSyncer
+	resolver      *repository.IPResolver
+	sysMgr        *system.Manager
+}
+
+func (c *ConfigController) SetOverviewCache(cache *syncer.DeviceOverviewCache) {
+	c.overviewCache = cache
 }
 
 func NewConfigController(
@@ -123,9 +130,12 @@ func (c *ConfigController) RegisterRoutes(r *gin.Engine) {
 		cfg.POST("/exporters/snmp-interfaces", adminOnly, c.SnmpWalkInterfaces)
 		cfg.POST("/exporters/snmp-sync-all", adminOnly, c.SnmpSyncAllExporters)
 
-		// 4. Alert Thresholds & System Info
+		// 4. Alert Thresholds, Notification Channels & System Info
 		cfg.GET("/system-info", c.GetSystemInfo)
 		cfg.POST("/alert-thresholds", adminOnly, c.SaveAlertThresholds)
+		cfg.GET("/notify-settings", adminOnly, c.GetNotifySettings)
+		cfg.POST("/notify-settings", adminOnly, c.SaveNotifySettings)
+		cfg.POST("/notify-settings/test", adminOnly, c.TestNotifySettings)
 
 		// 5. LibreNMS Integration & Auto-Discovery
 		cfg.GET("/librenms/status", c.GetLibreNMSStatus)
@@ -167,6 +177,16 @@ func (c *ConfigController) GetBusinessGroups(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5001, Message: err.Error()})
 		return
 	}
+	scope := resolveRequestScope(c.repo, ctx)
+	if !scope.IsAdmin && len(scope.AllowedSubnets) > 0 {
+		var filtered []model.BusinessGroup
+		for _, g := range groups {
+			if containsStringFold(scope.AllowedSubnets, g.CIDR) || containsStringFold(scope.AllowedSubnets, g.Department) || containsStringFold(scope.AllowedSubnets, g.GroupName) {
+				filtered = append(filtered, g)
+			}
+		}
+		groups = filtered
+	}
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "success", Data: groups})
 }
 
@@ -193,6 +213,7 @@ func (c *ConfigController) SaveBusinessGroup(ctx *gin.Context) {
 	if c.resolver != nil {
 		_ = c.resolver.Reload(ctx.Request.Context(), c.repo)
 	}
+	recordAudit(c.repo, ctx, "SUBNET_SAVE", item.CIDR, item.GroupName+" ("+item.Department+")", "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "Business group saved successfully"})
 }
 
@@ -210,6 +231,7 @@ func (c *ConfigController) DeleteBusinessGroup(ctx *gin.Context) {
 	if c.resolver != nil {
 		_ = c.resolver.Reload(ctx.Request.Context(), c.repo)
 	}
+	recordAudit(c.repo, ctx, "SUBNET_DELETE", idStr, "Deleted business group", "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "Business group deleted successfully"})
 }
 
@@ -218,6 +240,16 @@ func (c *ConfigController) GetSubnetsSummary(ctx *gin.Context) {
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5001, Message: err.Error()})
 		return
+	}
+	scope := resolveRequestScope(c.repo, ctx)
+	if !scope.IsAdmin && len(scope.AllowedSubnets) > 0 {
+		var filtered []model.SubnetSummaryItem
+		for _, s := range summary {
+			if containsStringFold(scope.AllowedSubnets, s.CIDR) || containsStringFold(scope.AllowedSubnets, s.Department) || containsStringFold(scope.AllowedSubnets, s.GroupName) {
+				filtered = append(filtered, s)
+			}
+		}
+		summary = filtered
 	}
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "success", Data: summary})
 }
@@ -252,6 +284,7 @@ func (c *ConfigController) SaveAppMapping(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: err.Error()})
 		return
 	}
+	recordAudit(c.repo, ctx, "APP_SAVE", fmt.Sprintf("%d/%d", item.Proto, item.Port), item.AppName, "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "App mapping saved successfully"})
 }
 
@@ -274,6 +307,7 @@ func (c *ConfigController) DeleteAppMapping(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5003, Message: "Failed to delete app mapping: " + err.Error()})
 		return
 	}
+	recordAudit(c.repo, ctx, "APP_DELETE", protoStr+"/"+portStr, "Deleted app mapping", "SUCCESS")
 
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "App mapping deleted successfully"})
 }
@@ -284,6 +318,16 @@ func (c *ConfigController) GetExporters(ctx *gin.Context) {
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5001, Message: err.Error()})
 		return
+	}
+	scope := resolveRequestScope(c.repo, ctx)
+	if !scope.IsAdmin && len(scope.AllowedExporters) > 0 {
+		var filtered []model.ExporterDevice
+		for _, dev := range exporters {
+			if containsStringFold(scope.AllowedExporters, dev.ExporterIP) {
+				filtered = append(filtered, dev)
+			}
+		}
+		exporters = filtered
 	}
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "success", Data: exporters})
 }
@@ -305,6 +349,10 @@ func (c *ConfigController) SaveExporter(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: err.Error()})
 		return
 	}
+	if c.overviewCache != nil {
+		c.overviewCache.Invalidate()
+	}
+	recordAudit(c.repo, ctx, "EXPORTER_SAVE", item.ExporterIP, fmt.Sprintf("%s (sampling=%d)", item.DeviceName, item.SamplingRate), "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "Exporter device saved successfully"})
 }
 
@@ -318,6 +366,10 @@ func (c *ConfigController) DeleteExporter(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: err.Error()})
 		return
 	}
+	if c.overviewCache != nil {
+		c.overviewCache.Invalidate()
+	}
+	recordAudit(c.repo, ctx, "EXPORTER_DELETE", ip, "Deleted exporter device", "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "Exporter device deleted successfully"})
 }
 
@@ -355,7 +407,201 @@ func (c *ConfigController) SaveAlertThresholds(ctx *gin.Context) {
 	if c.alertEngine != nil {
 		c.alertEngine.SetConfig(payload.PortScanThreshold, payload.SilenceMinutes)
 	}
-	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "Alert thresholds updated successfully"})
+	recordAudit(c.repo, ctx, "THRESHOLDS_SAVE", "global", fmt.Sprintf("portScan=%d, silence=%dm", payload.PortScanThreshold, payload.SilenceMinutes), "SUCCESS")
+	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "Alert thresholds updated and persisted successfully"})
+}
+
+func (c *ConfigController) GetNotifySettings(ctx *gin.Context) {
+	var cfg model.NotifySettings
+	if c.alertEngine != nil {
+		cfg = c.alertEngine.GetNotifySettings()
+	} else if c.repo != nil {
+		cfg, _ = c.repo.GetNotifySettings(ctx.Request.Context())
+	}
+	if cfg.Channel == "" {
+		cfg.Channel = "wecom"
+	}
+	if cfg.SMTPPort <= 0 {
+		cfg.SMTPPort = 587
+	}
+	if cfg.SMTPTLS == "" {
+		cfg.SMTPTLS = "starttls"
+	}
+	cfg.WebhookSecret = MaskSecret(cfg.WebhookSecret)
+	cfg.SMTPPassword = MaskSecret(cfg.SMTPPassword)
+	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "success", Data: cfg})
+}
+
+func (c *ConfigController) SaveNotifySettings(ctx *gin.Context) {
+	var req model.NotifySettings
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4001, Message: "Invalid payload: " + err.Error()})
+		return
+	}
+	existingSecret := ""
+	existingSMTPPass := ""
+	if c.repo != nil {
+		if sc, err := c.repo.GetSystemConfigs(ctx.Request.Context()); err == nil {
+			existingSecret = sc["notify_webhook_secret"]
+			existingSMTPPass = sc["notify_smtp_password"]
+		}
+	}
+	if c.alertEngine != nil {
+		cur := c.alertEngine.GetNotifySettings()
+		if existingSecret == "" {
+			existingSecret = cur.WebhookSecret
+		}
+		if existingSMTPPass == "" {
+			existingSMTPPass = cur.SMTPPassword
+		}
+	}
+	req.Channel = strings.ToLower(strings.TrimSpace(req.Channel))
+	if req.Channel == "" {
+		req.Channel = "wecom"
+	}
+	req.WebhookURL = strings.TrimSpace(req.WebhookURL)
+	req.WebhookSecret = resolveSecretForSave(strings.TrimSpace(req.WebhookSecret), existingSecret)
+
+	req.SMTPHost = strings.TrimSpace(req.SMTPHost)
+	if req.SMTPPort <= 0 {
+		if strings.EqualFold(req.SMTPTLS, "ssl") {
+			req.SMTPPort = 465
+		} else {
+			req.SMTPPort = 587
+		}
+	}
+	req.SMTPTLS = strings.ToLower(strings.TrimSpace(req.SMTPTLS))
+	if req.SMTPTLS != "none" && req.SMTPTLS != "starttls" && req.SMTPTLS != "ssl" {
+		req.SMTPTLS = "starttls"
+	}
+	req.SMTPUser = strings.TrimSpace(req.SMTPUser)
+	req.SMTPFrom = strings.TrimSpace(req.SMTPFrom)
+	req.EmailTo = strings.TrimSpace(req.EmailTo)
+	req.SMTPPassword = resolveSecretForSave(req.SMTPPassword, existingSMTPPass)
+
+	if c.repo != nil {
+		err := c.repo.SaveSystemConfigs(ctx.Request.Context(), map[string]string{
+			"notify_enabled":        strconv.FormatBool(req.Enabled),
+			"notify_channel":        req.Channel,
+			"notify_webhook_url":    req.WebhookURL,
+			"notify_webhook_secret": req.WebhookSecret,
+			"notify_on_resolve":     strconv.FormatBool(req.NotifyOnResolve),
+			"notify_email_enabled":  strconv.FormatBool(req.EmailEnabled),
+			"notify_smtp_host":      req.SMTPHost,
+			"notify_smtp_port":      strconv.Itoa(req.SMTPPort),
+			"notify_smtp_user":      req.SMTPUser,
+			"notify_smtp_password":  req.SMTPPassword,
+			"notify_smtp_tls":       req.SMTPTLS,
+			"notify_smtp_from":      req.SMTPFrom,
+			"notify_email_to":       req.EmailTo,
+		})
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "保存通知配置失败: " + err.Error()})
+			return
+		}
+	}
+	if c.alertEngine != nil {
+		c.alertEngine.SetNotifySettings(req)
+	}
+	recordAudit(c.repo, ctx, "NOTIFY_SETTINGS_SAVE", req.Channel, fmt.Sprintf("webhook=%v, email=%v, smtp=%s", req.Enabled, req.EmailEnabled, req.SMTPHost), "SUCCESS")
+	masked := req
+	masked.WebhookSecret = MaskSecret(req.WebhookSecret)
+	masked.SMTPPassword = MaskSecret(req.SMTPPassword)
+	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "告警推送配置已保存并热生效", Data: masked})
+}
+
+func (c *ConfigController) TestNotifySettings(ctx *gin.Context) {
+	var req model.NotifySettings
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4001, Message: "Invalid payload: " + err.Error()})
+		return
+	}
+	var savedURL, savedSecret, savedSMTPHost, savedSMTPPass string
+	if c.alertEngine != nil {
+		cur := c.alertEngine.GetNotifySettings()
+		savedURL = cur.WebhookURL
+		savedSecret = cur.WebhookSecret
+		savedSMTPHost = cur.SMTPHost
+		savedSMTPPass = cur.SMTPPassword
+	}
+	if (savedSecret == "" || savedSMTPPass == "") && c.repo != nil {
+		if sc, err := c.repo.GetSystemConfigs(ctx.Request.Context()); err == nil {
+			if savedURL == "" {
+				savedURL = sc["notify_webhook_url"]
+			}
+			if savedSecret == "" {
+				savedSecret = sc["notify_webhook_secret"]
+			}
+			if savedSMTPHost == "" {
+				savedSMTPHost = sc["notify_smtp_host"]
+			}
+			if savedSMTPPass == "" {
+				savedSMTPPass = sc["notify_smtp_password"]
+			}
+		}
+	}
+
+	if req.Enabled {
+		resolvedSecret, err := resolveSecretForTest(req.WebhookURL, savedURL, strings.TrimSpace(req.WebhookSecret), savedSecret)
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4003, Message: err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.WebhookURL) == "" {
+			req.WebhookURL = savedURL
+		}
+		if strings.TrimSpace(req.Channel) == "" {
+			req.Channel = "wecom"
+		}
+		req.WebhookSecret = resolvedSecret
+	}
+
+	if req.EmailEnabled {
+		resolvedPass, err := resolveSecretForTest(req.SMTPHost, savedSMTPHost, req.SMTPPassword, savedSMTPPass)
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4003, Message: err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.SMTPHost) == "" {
+			req.SMTPHost = savedSMTPHost
+		}
+		req.SMTPPassword = resolvedPass
+	}
+
+	sampleEv := model.AlertEvent{
+		ID:             "ALT-TEST-PROBE",
+		RuleName:       "线路高带宽利用率告警 (测试推送)",
+		Type:           "BANDWIDTH_UTILIZATION",
+		Severity:       alert.SeverityHigh,
+		Status:         "OPEN",
+		DeviceName:     "Core-FW-Sample",
+		ExporterIP:     "10.23.251.238",
+		IfName:         "port1 (WAN 互联网专线)",
+		Title:          "NetFlow Pro 告警推送通道连通性测试",
+		Description:    "这是一条模拟专线超限告警消息，包含关联占用最大内网 IP 样例展示。",
+		MetricValue:    82.5,
+		ThresholdValue: 70,
+		Unit:           "%",
+		LastSeen:       time.Now().Format("2006-01-02 15:04:05"),
+		HitCount:       1,
+		TopInternalIPs: []model.TopInternalIPItem{
+			{IP: "10.40.6.86", Hostname: "sample-host", SubnetName: "研发网段", FormattedRate: "625.40 Mbps", SharePct: 64.8, TopPeersSummary: "-> 203.0.113.10:443"},
+		},
+	}
+
+	if err := alert.SendAlertNotifications(ctx.Request.Context(), req, sampleEv, false); err != nil {
+		ctx.JSON(http.StatusOK, model.ResponseEnvelope{
+			Code:    5002,
+			Message: "测试推送失败: " + err.Error(),
+			Data:    gin.H{"sent": false, "error": err.Error()},
+		})
+		return
+	}
+	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
+		Code:    0,
+		Message: "测试告警消息已成功发送至已启用的通知渠道",
+		Data:    gin.H{"sent": true},
+	})
 }
 
 // 5. SNMP Device Details & Interface Management Handlers
@@ -409,6 +655,9 @@ func (c *ConfigController) SaveDeviceInterface(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: err.Error()})
 		return
 	}
+	if c.overviewCache != nil {
+		c.overviewCache.Invalidate()
+	}
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "接口定义已保存生效"})
 }
 
@@ -423,13 +672,18 @@ func (c *ConfigController) SnmpWalkInterfaces(ctx *gin.Context) {
 	ip := strings.TrimSpace(req.ExporterIP)
 	if c.syncer != nil {
 		if err := c.syncer.SyncDevice(ctx.Request.Context(), ip); err != nil {
-			ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "从 LibreNMS 同步设备失败: " + err.Error()})
+			recordAudit(c.repo, ctx, "LIBRENMS_SYNC", ip, err.Error(), "FAILED")
+			ctx.JSON(http.StatusBadGateway, model.ResponseEnvelope{Code: 5002, Message: "从 LibreNMS 同步设备失败: " + err.Error()})
 			return
 		}
 	}
+	if c.overviewCache != nil {
+		_ = c.overviewCache.RefreshOnce(ctx.Request.Context())
+	}
+	recordAudit(c.repo, ctx, "LIBRENMS_SYNC", ip, "Synced single device interfaces and remarks via SNMP/LibreNMS", "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
 		Code:    0,
-		Message: fmt.Sprintf("设备 %s 端口与描述已成功通过 LibreNMS 同步", ip),
+		Message: fmt.Sprintf("设备 %s 端口与备注已成功通过 LibreNMS 同步", ip),
 	})
 }
 
@@ -471,13 +725,17 @@ func (c *ConfigController) SyncAllFromLibreNMS(ctx *gin.Context) {
 
 	count, err := c.syncer.SyncAllRegisteredDevices(ctx.Request.Context())
 	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "从 LibreNMS 同步失败: " + err.Error()})
+		recordAudit(c.repo, ctx, "LIBRENMS_SYNC_ALL", "all", err.Error(), "FAILED")
+		ctx.JSON(http.StatusBadGateway, model.ResponseEnvelope{Code: 5002, Message: "从 LibreNMS 同步失败: " + err.Error()})
 		return
 	}
-
+	if c.overviewCache != nil {
+		_ = c.overviewCache.RefreshOnce(ctx.Request.Context())
+	}
+	recordAudit(c.repo, ctx, "LIBRENMS_SYNC_ALL", "all", fmt.Sprintf("Synced %d devices", count), "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
 		Code:    0,
-		Message: fmt.Sprintf("已成功从 LibreNMS 批量同步了 %d 台网络资产设备与全部端口信息", count),
+		Message: fmt.Sprintf("已成功从 LibreNMS 批量同步了 %d 台网络资产设备与全部端口备注信息", count),
 		Data: gin.H{
 			"total_synced": count,
 		},
@@ -495,10 +753,15 @@ func (c *ConfigController) SyncDeviceFromLibreNMS(ctx *gin.Context) {
 		return
 	}
 	if err := c.syncer.SyncDevice(ctx.Request.Context(), ip); err != nil {
-		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "从 LibreNMS 同步失败: " + err.Error()})
+		recordAudit(c.repo, ctx, "LIBRENMS_SYNC", ip, err.Error(), "FAILED")
+		ctx.JSON(http.StatusBadGateway, model.ResponseEnvelope{Code: 5002, Message: "从 LibreNMS 同步失败: " + err.Error()})
 		return
 	}
-	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: fmt.Sprintf("已成功从 LibreNMS 同步设备 %s 及其端口信息", ip)})
+	if c.overviewCache != nil {
+		_ = c.overviewCache.RefreshOnce(ctx.Request.Context())
+	}
+	recordAudit(c.repo, ctx, "LIBRENMS_SYNC", ip, "Synced device name and port aliases from LibreNMS", "SUCCESS")
+	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: fmt.Sprintf("已成功从 LibreNMS 同步设备 %s 及其端口备注信息", ip)})
 }
 
 // 7. Third-Party API Settings Handlers
@@ -603,6 +866,9 @@ func (c *ConfigController) SaveApiSettings(ctx *gin.Context) {
 	// Hot reload in-memory clients immediately
 	if c.libreClient != nil && req.LibreNMSURL != "" {
 		c.libreClient.UpdateConfig(req.LibreNMSURL, resolvedLibreToken)
+		if c.overviewCache != nil {
+			c.overviewCache.Invalidate()
+		}
 	}
 	if c.netboxClient != nil && req.NetBoxURL != "" {
 		c.netboxClient.UpdateConfig(req.NetBoxURL, resolvedNetboxToken)
@@ -623,6 +889,7 @@ func (c *ConfigController) SaveApiSettings(ctx *gin.Context) {
 	maskedResp.LibreNMSToken = MaskSecret(resolvedLibreToken)
 	maskedResp.NetBoxToken = MaskSecret(resolvedNetboxToken)
 	maskedResp.LdapBindPassword = MaskSecret(resolvedLdapPass)
+	recordAudit(c.repo, ctx, "API_SETTINGS_SAVE", "integrations", fmt.Sprintf("libre=%s, netbox=%s, ldapEnabled=%v", req.LibreNMSURL, req.NetBoxURL, req.LdapEnabled), "SUCCESS")
 
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
 		Code:    0,
@@ -879,13 +1146,24 @@ func (c *ConfigController) TriggerNetboxSync(ctx *gin.Context) {
 		return
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(ctx.DefaultQuery("mode", "delta")))
+	isFull := mode == "full"
+	msg := "已触发 NetBox 增量同步任务，正在后台拉取变更 IP 与网段..."
+	if isFull {
+		msg = "已触发 NetBox 全量对账同步任务，正在后台校验全部 IP 与网段..."
+	}
+
 	go func() {
-		_ = c.netboxSyncer.SyncNow(context.Background())
+		if isFull {
+			_ = c.netboxSyncer.SyncFull(context.Background())
+		} else {
+			_ = c.netboxSyncer.SyncDelta(context.Background())
+		}
 	}()
 
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
 		Code:    0,
-		Message: "已触发 NetBox 全量同步任务，正在后台高速拉取并写入本地数据库...",
+		Message: msg,
 		Data:    c.netboxSyncer.GetStatus(),
 	})
 }
@@ -916,9 +1194,11 @@ func (c *ConfigController) RestartService(ctx *gin.Context) {
 	}
 	msg, err := c.sysMgr.RestartService(ctx.Request.Context(), req.ServiceID)
 	if err != nil {
+		recordAudit(c.repo, ctx, "SERVICE_RESTART", req.ServiceID, err.Error(), "FAILED")
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: err.Error()})
 		return
 	}
+	recordAudit(c.repo, ctx, "SERVICE_RESTART", req.ServiceID, msg, "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: msg})
 }
 
@@ -937,7 +1217,17 @@ func (c *ConfigController) RunSystemInspection(ctx *gin.Context) {
 
 // 8. Account Management & Unified Configuration Export/Import Handlers
 
+func generateStrongPassword(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
 func (c *ConfigController) GetUsers(ctx *gin.Context) {
+	if c.repo == nil {
+		ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "success", Data: []model.UserConfigItem{}})
+		return
+	}
 	users, err := c.repo.GetAllUsers(ctx.Request.Context())
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5001, Message: err.Error()})
@@ -947,17 +1237,22 @@ func (c *ConfigController) GetUsers(ctx *gin.Context) {
 	safeUsers := make([]model.UserConfigItem, len(users))
 	for i, u := range users {
 		safeUsers[i] = model.UserConfigItem{
-			Username:    u.Username,
-			DisplayName: u.DisplayName,
-			Role:        u.Role,
-			AuthType:    u.AuthType,
+			Username:         u.Username,
+			DisplayName:      u.DisplayName,
+			Role:             u.Role,
+			AuthType:         u.AuthType,
+			AllowedExporters: u.AllowedExporters,
+			AllowedSubnets:   u.AllowedSubnets,
 		}
 	}
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "success", Data: safeUsers})
 }
 
 func (c *ConfigController) SaveUserAccount(ctx *gin.Context) {
-	var req model.UserConfigItem
+	var req struct {
+		model.UserConfigItem
+		GeneratePassword bool `json:"generate_password"`
+	}
 	if err := ctx.ShouldBindJSON(&req); err != nil {
 		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4001, Message: "请求格式错误: " + err.Error()})
 		return
@@ -972,14 +1267,19 @@ func (c *ConfigController) SaveUserAccount(ctx *gin.Context) {
 		req.DisplayName = req.Username
 	}
 	if req.Role == "" {
-		req.Role = "admin"
+		req.Role = "viewer"
 	}
 	if req.AuthType == "" {
 		req.AuthType = "local"
 	}
 
+	var generatedPlain string
 	pwdHash := req.PasswordHash
 	if req.Password != "" {
+		if req.AuthType == "local" && len(req.Password) < 8 {
+			ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4002, Message: "本地账号密码长度不能少于 8 位"})
+			return
+		}
 		hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 		if err != nil {
 			ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5001, Message: "密码加密失败: " + err.Error()})
@@ -987,26 +1287,50 @@ func (c *ConfigController) SaveUserAccount(ctx *gin.Context) {
 		}
 		pwdHash = string(hashed)
 	} else if pwdHash == "" {
-		if existing, err := c.repo.GetUser(ctx.Request.Context(), req.Username); err == nil && existing != nil && existing.PasswordHash != "" {
+		var existing *model.SystemUser
+		if c.repo != nil {
+			existing, _ = c.repo.GetUser(ctx.Request.Context(), req.Username)
+		}
+		if existing != nil && existing.PasswordHash != "" {
 			pwdHash = existing.PasswordHash
-		} else {
-			hashed, _ := bcrypt.GenerateFromPassword([]byte("admin"), bcrypt.DefaultCost)
+		} else if req.AuthType == "ldap" {
+			hashed, _ := bcrypt.GenerateFromPassword([]byte(generateStrongPassword(24)), bcrypt.DefaultCost)
 			pwdHash = string(hashed)
+		} else if req.GeneratePassword {
+			generatedPlain = generateStrongPassword(12)
+			hashed, _ := bcrypt.GenerateFromPassword([]byte(generatedPlain), bcrypt.DefaultCost)
+			pwdHash = string(hashed)
+		} else {
+			ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4002, Message: "新建本地账号禁止密码留空（请设置至少 8 位密码，或选择自动生成强随机密码）"})
+			return
 		}
 	}
 
 	u := &model.SystemUser{
-		Username:     req.Username,
-		PasswordHash: pwdHash,
-		DisplayName:  req.DisplayName,
-		Role:         req.Role,
-		AuthType:     req.AuthType,
+		Username:         req.Username,
+		PasswordHash:     pwdHash,
+		DisplayName:      req.DisplayName,
+		Role:             req.Role,
+		AuthType:         req.AuthType,
+		AllowedExporters: req.AllowedExporters,
+		AllowedSubnets:   req.AllowedSubnets,
 	}
-	if err := c.repo.SaveUser(ctx.Request.Context(), u); err != nil {
-		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "保存账号失败: " + err.Error()})
-		return
+	if c.repo != nil {
+		if err := c.repo.SaveUser(ctx.Request.Context(), u); err != nil {
+			recordAudit(c.repo, ctx, "USER_SAVE", req.Username, err.Error(), "FAILED")
+			ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "保存账号失败: " + err.Error()})
+			return
+		}
 	}
-	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "账号配置已保存生效"})
+	recordAudit(c.repo, ctx, "USER_SAVE", req.Username, fmt.Sprintf("role=%s auth=%s exp=%d sub=%d", req.Role, req.AuthType, len(req.AllowedExporters), len(req.AllowedSubnets)), "SUCCESS")
+	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
+		Code:    0,
+		Message: "账号配置已保存生效",
+		Data: gin.H{
+			"username":           req.Username,
+			"generated_password": generatedPlain,
+		},
+	})
 }
 
 func (c *ConfigController) DeleteUserAccount(ctx *gin.Context) {
@@ -1020,9 +1344,11 @@ func (c *ConfigController) DeleteUserAccount(ctx *gin.Context) {
 		return
 	}
 	if err := c.repo.DeleteUser(ctx.Request.Context(), username); err != nil {
+		recordAudit(c.repo, ctx, "USER_DELETE", username, err.Error(), "FAILED")
 		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: "删除账号失败: " + err.Error()})
 		return
 	}
+	recordAudit(c.repo, ctx, "USER_DELETE", username, "Deleted user account", "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "账号已成功删除"})
 }
 
@@ -1107,6 +1433,17 @@ func (c *ConfigController) ExportConfigBundle(ctx *gin.Context) {
 			Interfaces:        interfaces,
 			AppMappings:       apps,
 		}
+		if rules, err := c.repo.GetAlertRules(rCtx); err == nil {
+			bundle.SnmpApi.AlertRules = rules
+		}
+		ns := model.NotifySettings{
+			Enabled:         sysConfigs["notify_enabled"] == "true",
+			Channel:         sysConfigs["notify_channel"],
+			WebhookURL:      sysConfigs["notify_webhook_url"],
+			WebhookSecret:   sysConfigs["notify_webhook_secret"],
+			NotifyOnResolve: sysConfigs["notify_on_resolve"] != "false",
+		}
+		bundle.SnmpApi.NotifySettings = &ns
 	}
 
 	if hasSection("ipam") {
@@ -1124,6 +1461,7 @@ func (c *ConfigController) ExportConfigBundle(ctx *gin.Context) {
 		}
 	}
 
+	recordAudit(c.repo, ctx, "CONFIG_EXPORT", sectionsParam, "Exported platform configuration bundle", "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
 		Code:    0,
 		Message: "配置文件导出成功",
@@ -1208,7 +1546,7 @@ func (c *ConfigController) ImportConfigBundle(ctx *gin.Context) {
 				if existing, err := c.repo.GetUser(rCtx, uname); err == nil && existing != nil && existing.PasswordHash != "" {
 					pwdHash = existing.PasswordHash
 				} else {
-					hashed, _ := bcrypt.GenerateFromPassword([]byte("admin"), bcrypt.DefaultCost)
+					hashed, _ := bcrypt.GenerateFromPassword([]byte(generateStrongPassword(24)), bcrypt.DefaultCost)
 					pwdHash = string(hashed)
 				}
 			}
@@ -1225,11 +1563,13 @@ func (c *ConfigController) ImportConfigBundle(ctx *gin.Context) {
 				authType = "local"
 			}
 			if err := c.repo.SaveUser(rCtx, &model.SystemUser{
-				Username:     uname,
-				PasswordHash: pwdHash,
-				DisplayName:  dname,
-				Role:         role,
-				AuthType:     authType,
+				Username:         uname,
+				PasswordHash:     pwdHash,
+				DisplayName:      dname,
+				Role:             role,
+				AuthType:         authType,
+				AllowedExporters: u.AllowedExporters,
+				AllowedSubnets:   u.AllowedSubnets,
 			}); err == nil {
 				importedUsers++
 			}
@@ -1255,6 +1595,23 @@ func (c *ConfigController) ImportConfigBundle(ctx *gin.Context) {
 		}
 		if sa.PortScanThreshold > 0 && sa.SilenceMinutes > 0 && c.alertEngine != nil {
 			c.alertEngine.SetConfig(sa.PortScanThreshold, sa.SilenceMinutes)
+		}
+		for _, r := range sa.AlertRules {
+			_ = c.repo.SaveAlertRule(rCtx, r)
+		}
+		if len(sa.AlertRules) > 0 && c.alertEngine != nil {
+			_ = c.alertEngine.ReloadRules(rCtx)
+		}
+		if sa.NotifySettings != nil {
+			ns := sa.NotifySettings
+			sysConfigsToSave["notify_enabled"] = strconv.FormatBool(ns.Enabled)
+			sysConfigsToSave["notify_channel"] = strings.TrimSpace(ns.Channel)
+			sysConfigsToSave["notify_webhook_url"] = strings.TrimSpace(ns.WebhookURL)
+			sysConfigsToSave["notify_webhook_secret"] = strings.TrimSpace(ns.WebhookSecret)
+			sysConfigsToSave["notify_on_resolve"] = strconv.FormatBool(ns.NotifyOnResolve)
+			if c.alertEngine != nil {
+				c.alertEngine.SetNotifySettings(*ns)
+			}
 		}
 
 		for _, dev := range sa.Exporters {
@@ -1345,6 +1702,7 @@ func (c *ConfigController) ImportConfigBundle(ctx *gin.Context) {
 		importedUsers, importedExporters, importedInterfaces, importedApps, importedSubnets, importedHosts,
 	)
 
+	recordAudit(c.repo, ctx, "CONFIG_IMPORT", sectionsParam, summaryMsg, "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{
 		Code:    0,
 		Message: summaryMsg,

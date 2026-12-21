@@ -429,6 +429,11 @@
                     <i class="fas fa-network-wired"></i>
                     <span>网络统计</span>
                 </button>
+                <button type="button" class="sidebar-btn" :class="{ active: activeNav === 'alerts' }" @click="switchNav('alerts')">
+                    <i class="fas fa-bell" :class="alertSummary.total_active > 0 ? 'text-danger' : ''"></i>
+                    <span class="flex-grow-1">告警与 IP 排查</span>
+                    <span v-if="alertSummary.total_active > 0" class="badge bg-danger rounded-pill" style="font-size: 0.7rem;">{{ alertSummary.total_active }}</span>
+                </button>
                 <button type="button" class="sidebar-btn" :class="{ active: activeNav === 'settings' }" @click="switchNav('settings')">
                     <i class="fas fa-sliders-h"></i>
                     <span>设置</span>
@@ -456,12 +461,26 @@
                         <span v-else-if="activeNav === 'monitor'"><i class="fas fa-server text-primary me-1"></i>设备管理</span>
                         <span v-else-if="activeNav === 'traffic_analysis'"><i class="fas fa-chart-line text-primary me-1"></i>流量分析平台</span>
                         <span v-else-if="activeNav === 'network'"><i class="fas fa-network-wired text-primary me-1"></i>网络统计 (Subnets & IPAM)</span>
+                        <span v-else-if="activeNav === 'alerts'"><i class="fas fa-bell text-danger me-1"></i>智能告警中心与 IP 流量排查</span>
                         <span v-else-if="activeNav === 'settings'"><i class="fas fa-sliders-h text-primary me-1"></i>应用协议字典与系统 SLA 监控</span>
                     </h6>
                     <span class="badge-source ms-2"><i class="fas fa-database me-1"></i>{{ dataSourceLabel }}</span>
                 </div>
 
                 <div class="d-flex align-items-center gap-2">
+                    <!-- Quick Global IP Traffic Lookup -->
+                    <div class="input-group input-group-sm d-none d-lg-flex" style="width: 230px;">
+                        <span class="input-group-text py-0 px-2" style="background: var(--bg-card); border-color: var(--input-border); color: var(--text-muted);"><i class="fas fa-crosshairs text-info"></i></span>
+                        <input type="text" class="form-control form-control-sm font-monospace" v-model="quickHeaderIp" placeholder="键入 IP 回车查流量..." @keyup.enter="jumpToIpInspector(quickHeaderIp)" style="font-size: 0.78rem;">
+                        <button type="button" class="btn btn-outline-info btn-sm py-0 px-2" @click="jumpToIpInspector(quickHeaderIp)" title="立即分析该 IP 流量">
+                            <i class="fas fa-search"></i>
+                        </button>
+                    </div>
+                    <!-- Alert Bell Shortcut -->
+                    <button type="button" class="btn btn-sm position-relative" :class="alertSummary.total_active > 0 ? 'btn-outline-danger' : 'btn-outline-secondary'" @click="switchNav('alerts')" title="查看活跃告警与排查占用最高 IP">
+                        <i class="fas fa-bell"></i>
+                        <span v-if="alertSummary.total_active > 0" class="ms-1 fw-bold">{{ alertSummary.total_active }}</span>
+                    </button>
                     <!-- User Profile & Action Dropdown -->
                     <div class="dropdown" v-if="currentUser">
                         <button id="userDropdownBtn" class="btn btn-sm btn-outline-secondary dropdown-toggle d-flex align-items-center gap-2" type="button" data-bs-toggle="dropdown" aria-expanded="false" style="border-color: var(--border-color); color: var(--text-main);">
@@ -494,6 +513,18 @@
                         <i class="fas" :class="isDark ? 'fa-sun text-warning' : 'fa-moon text-primary'"></i>
                         <span class="fw-bold" style="font-size: 0.8rem;">{{ isDark ? '白天模式' : '夜间模式' }}</span>
                     </button>
+                    <!-- Auto-Refresh Duty Switch -->
+                    <div class="input-group input-group-sm d-none d-xl-flex" style="width: auto;" title="值守自动刷新频率">
+                        <span class="input-group-text py-0 px-2" style="background: var(--bg-card); border-color: var(--input-border); color: var(--text-muted); font-size: 0.75rem;">
+                            <i class="fas fa-satellite-dish me-1" :class="autoRefreshSec > 0 ? 'text-success' : ''"></i>值守
+                        </span>
+                        <select class="form-select form-select-sm py-0" style="width: 78px; font-size: 0.76rem;" :value="autoRefreshSec" @change="setAutoRefresh(Number($event.target.value))">
+                            <option :value="0">关闭</option>
+                            <option :value="15">15s</option>
+                            <option :value="30">30s</option>
+                            <option :value="60">1m</option>
+                        </select>
+                    </div>
                     <!-- Refresh Button -->
                     <span class="small d-none d-md-inline" :style="{color: 'var(--text-muted)'}"><i class="fas fa-clock me-1"></i>最后刷新: {{ lastRefreshTime }}</span>
                     <button class="btn btn-outline-primary btn-sm" @click="refreshCurrentNav" :disabled="loading || deviceOverviewLoading">
@@ -619,8 +650,16 @@
                 <div class="col-12">
                     <div class="dashboard-card">
                         <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
-                            <span><i class="fas fa-chart-area text-primary me-2"></i>双向带宽时序走势图 (含 P95 计费基准线)</span>
-                            <div class="d-flex align-items-center gap-2">
+                            <span>
+                                <i class="fas fa-chart-area text-primary me-2"></i>双向带宽时序走势图 (含 P95 计费基准线)
+                                <span v-if="trendCompareLabel" class="badge bg-warning text-dark ms-2 font-monospace">{{ trendCompareLabel }} · 总量 {{ trendCompareVolumeFormatted }}</span>
+                            </span>
+                            <div class="d-flex align-items-center flex-wrap gap-2">
+                                <div class="btn-group btn-group-sm" role="group" aria-label="同期基线对比">
+                                    <button type="button" class="btn btn-outline-secondary py-0 px-2" :class="trendCompare === '' ? 'active' : ''" @click="setTrendCompare('')">无对比</button>
+                                    <button type="button" class="btn btn-outline-warning py-0 px-2" :class="trendCompare === 'yesterday' ? 'active' : ''" @click="setTrendCompare('yesterday')">昨日同期</button>
+                                    <button type="button" class="btn btn-outline-warning py-0 px-2" :class="trendCompare === 'last_week' ? 'active' : ''" @click="setTrendCompare('last_week')">上周同期</button>
+                                </div>
                                 <span class="badge border small" :class="isDark ? 'bg-dark border-secondary text-secondary' : 'bg-light border-secondary text-dark'"><i class="fas fa-chart-line text-danger me-1"></i>红虚线: 95th Percentile</span>
                             </div>
                         </div>
@@ -634,7 +673,14 @@
                 <div class="col-12">
                     <div class="dashboard-card">
                         <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
-                            <span><i class="fas fa-list-ol text-success me-2"></i>Top 10 业务统计</span>
+                            <div class="d-flex align-items-center flex-wrap gap-2">
+                                <span><i class="fas fa-list-ol text-success me-2"></i>Top 10 业务统计</span>
+                                <div v-if="topDim === 'ip'" class="btn-group btn-group-sm ms-1" role="group" aria-label="IP 排名维度">
+                                    <button type="button" class="btn py-0 px-2" :class="topIpMode === 'src' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setTopIpMode('src')">Top 源 IP</button>
+                                    <button type="button" class="btn py-0 px-2" :class="topIpMode === 'dst' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setTopIpMode('dst')">Top 目的 IP</button>
+                                    <button type="button" class="btn py-0 px-2" :class="topIpMode === 'pair' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setTopIpMode('pair')">Top 会话对 (Src↔Dst)</button>
+                                </div>
+                            </div>
                             <div class="btn-group btn-group-sm">
                                 <button class="btn btn-outline-secondary btn-sm py-1 px-3" :class="topDim === 'ip' ? 'active' : ''" @click="switchTopDim('ip')"><i class="fas fa-desktop me-1"></i>主机IP</button>
                                 <button class="btn btn-outline-secondary btn-sm py-1 px-3" :class="topDim === 'app' ? 'active' : ''" @click="switchTopDim('app')"><i class="fas fa-cubes me-1"></i>应用服务</button>
@@ -758,6 +804,9 @@
                                                 <span class="fw-bold fs-6" :style="{color: 'var(--text-main)'}">{{ dev.device_name }}</span>
                                                 <span class="badge" :class="getDeviceTypeBadgeClass(dev.device_type)">{{ dev.device_type }}</span>
                                                 <span class="badge bg-success small"><i class="fas fa-check-circle me-1"></i>在线监控中</span>
+                                                <span class="badge font-monospace" :class="dev.sampling_rate > 1 ? 'bg-warning text-dark' : 'bg-secondary bg-opacity-50'" :title="dev.sampling_rate > 0 ? '人工设定采样倍率' : '自动从 NetFlow/sFlow 报文提取采样率'">
+                                                    <i class="fas fa-percentage me-1"></i>{{ dev.sampling_rate > 0 ? ('1:' + dev.sampling_rate) : '采样:自动' }}
+                                                </span>
                                             </div>
                                             <div class="small d-flex flex-wrap gap-3" :style="{color: 'var(--text-muted)'}">
                                                 <span class="font-monospace"><i class="fas fa-network-wired me-1 text-primary"></i>IP: <strong class="ip-address-text">{{ dev.exporter_ip }}</strong></span>
@@ -1062,23 +1111,18 @@
                                 <input type="text" class="form-control form-control-sm" v-model="ifaceFilters.dstIp" placeholder="如 52.114.209.200" @keyup.enter="fetchInterfaceAnalytics">
                             </div>
 
-                            <!-- App Type Filter -->
+                            <!-- App Type Filter (Dynamically sourced from app_mapping) -->
                             <div class="col-md-2">
-                                <label class="small fw-bold" :style="{color: 'var(--text-muted)'}">应用协议 (App Type)</label>
-                                <select class="form-select form-select-sm" v-model="ifaceFilters.app" @change="fetchInterfaceAnalytics">
+                                <label class="small fw-bold" :style="{color: 'var(--text-muted)'}">应用协议 (动态字典)</label>
+                                <select class="form-select form-select-sm" v-model="ifaceFilters.app" @change="fetchInterfaceAnalytics(true)">
                                     <option value="">全部应用 (All Apps)</option>
-                                    <option value="web">Web (HTTP / HTTPS)</option>
-                                    <option value="dns">DNS (Port 53)</option>
-                                    <option value="ssh">SSH (Port 22)</option>
-                                    <option value="rdp">远程桌面 (RDP 3389)</option>
-                                    <option value="mysql">数据库 (MySQL/PG/Oracle)</option>
-                                    <option value="smb">文件共享 (SMB 445)</option>
+                                    <option v-for="opt in dynamicAppOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
                                 </select>
                             </div>
 
                             <!-- Actions -->
                             <div class="col-md-auto d-flex gap-2 align-items-end ms-auto">
-                                <button type="button" class="btn btn-primary btn-sm px-3" @click="fetchInterfaceAnalytics">
+                                <button type="button" class="btn btn-primary btn-sm px-3" @click="fetchInterfaceAnalytics(true)">
                                     <i class="fas fa-search me-1"></i>查询
                                 </button>
                                 <button type="button" class="btn btn-outline-secondary btn-sm" @click="resetIfaceFilters" title="重置筛选">
@@ -1110,31 +1154,57 @@
                     <div class="row g-3">
                         <div class="col-12">
                             <div class="dashboard-card">
-                                <div class="card-title">
+                                <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
                                     <span>
                                         <i class="fas fa-list-alt text-success me-2"></i>
-                                        接口实时会话与明细流记录 (Session & Flow Records)
+                                        接口实时会话与明细流记录 (共 {{ ifaceSessionTotal.toLocaleString() }} 条)
                                         <span v-if="ifaceSessionNotice" class="badge bg-warning text-dark ms-2 font-monospace" style="font-size: 11px;">
                                             <i class="fas fa-info-circle me-1"></i>{{ ifaceSessionNotice }}
                                         </span>
                                     </span>
-                                    <span class="small" :style="{color: 'var(--text-muted)'}">
-                                        提示：点击任意 IP 地址可一键填入上方 A 地址或 B 地址进行针对性精准追踪
-                                    </span>
+                                    <div class="d-flex align-items-center flex-wrap gap-2">
+                                        <span class="small d-none d-xl-inline" :style="{color: 'var(--text-muted)'}">
+                                            点击表头可排序，点击 IP 可填入 A/B 追踪
+                                        </span>
+                                        <button type="button" class="btn btn-sm btn-outline-success py-0 px-2 fw-bold" @click="exportInterfaceSessionsCSV" :disabled="ifaceExporting || ifaceSessionTotal === 0">
+                                            <i class="fas me-1" :class="ifaceExporting ? 'fa-spinner fa-spin' : 'fa-file-csv'"></i>导出完整 CSV
+                                        </button>
+                                    </div>
                                 </div>
                                 <div class="table-responsive" style="max-height: 480px; overflow-y: auto;">
                                     <table class="table top-table table-sm align-middle mb-0">
                                         <thead>
                                             <tr class="border-bottom" :style="{borderColor: 'var(--border-color)', color: 'var(--text-muted)'}">
                                                 <th style="width: 90px;">流向</th>
-                                                <th>源主机 (IP) : 端口 (Host A)</th>
-                                                <th>目标主机 (IP) : 端口 (Host B)</th>
+                                                <th style="cursor: pointer;" @click="toggleIfaceSessionSort('src_ip')">
+                                                    源主机 (IP) : 端口
+                                                    <i v-if="ifaceSessionSortBy === 'src_ip'" class="fas ms-1" :class="ifaceSessionSortOrder === 'asc' ? 'fa-sort-up' : 'fa-sort-down'"></i>
+                                                </th>
+                                                <th style="cursor: pointer;" @click="toggleIfaceSessionSort('dst_ip')">
+                                                    目标主机 (IP) : 端口
+                                                    <i v-if="ifaceSessionSortBy === 'dst_ip'" class="fas ms-1" :class="ifaceSessionSortOrder === 'asc' ? 'fa-sort-up' : 'fa-sort-down'"></i>
+                                                </th>
                                                 <th style="width: 100px;">协议 / 应用</th>
-                                                <th class="text-end" style="width: 140px;">持续时长 / 速率</th>
-                                                <th class="text-end" style="width: 120px;">传输流量</th>
-                                                <th class="text-end" style="width: 90px;">包数</th>
-                                                <th class="text-end" style="width: 150px;">首包时间</th>
-                                                <th class="text-end" style="width: 150px;">最近活跃</th>
+                                                <th class="text-end" style="width: 145px; cursor: pointer;" @click="toggleIfaceSessionSort('duration')">
+                                                    持续时长 / 速率
+                                                    <i v-if="ifaceSessionSortBy === 'duration'" class="fas ms-1" :class="ifaceSessionSortOrder === 'asc' ? 'fa-sort-up' : 'fa-sort-down'"></i>
+                                                </th>
+                                                <th class="text-end" style="width: 120px; cursor: pointer;" @click="toggleIfaceSessionSort('bytes')">
+                                                    传输流量
+                                                    <i v-if="ifaceSessionSortBy === 'bytes'" class="fas ms-1" :class="ifaceSessionSortOrder === 'asc' ? 'fa-sort-up' : 'fa-sort-down'"></i>
+                                                </th>
+                                                <th class="text-end" style="width: 95px; cursor: pointer;" @click="toggleIfaceSessionSort('pkts')">
+                                                    包数
+                                                    <i v-if="ifaceSessionSortBy === 'pkts'" class="fas ms-1" :class="ifaceSessionSortOrder === 'asc' ? 'fa-sort-up' : 'fa-sort-down'"></i>
+                                                </th>
+                                                <th class="text-end" style="width: 155px; cursor: pointer;" @click="toggleIfaceSessionSort('first_switched')">
+                                                    首包时间
+                                                    <i v-if="ifaceSessionSortBy === 'first_switched'" class="fas ms-1" :class="ifaceSessionSortOrder === 'asc' ? 'fa-sort-up' : 'fa-sort-down'"></i>
+                                                </th>
+                                                <th class="text-end" style="width: 155px; cursor: pointer;" @click="toggleIfaceSessionSort('last_switched')">
+                                                    最近活跃
+                                                    <i v-if="ifaceSessionSortBy === 'last_switched'" class="fas ms-1" :class="ifaceSessionSortOrder === 'asc' ? 'fa-sort-up' : 'fa-sort-down'"></i>
+                                                </th>
                                             </tr>
                                         </thead>
                                         <tbody>
@@ -1189,6 +1259,24 @@
                                             </tr>
                                         </tbody>
                                     </table>
+                                </div>
+                                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mt-2 pt-2 border-top" :style="{borderColor: 'var(--border-color)'}">
+                                    <div class="small font-monospace" :style="{color: 'var(--text-muted)'}">
+                                        第 <strong>{{ ifaceSessionPage }}</strong> / {{ ifaceSessionTotalPages }} 页 · 筛选命中总计 <strong>{{ ifaceSessionTotal.toLocaleString() }}</strong> 条
+                                    </div>
+                                    <div class="d-flex align-items-center gap-2">
+                                        <span class="small" :style="{color: 'var(--text-muted)'}">每页:</span>
+                                        <select class="form-select form-select-sm py-0" style="width: 72px;" :value="ifaceSessionPageSize" @change="changeIfaceSessionPageSize(Number($event.target.value))">
+                                            <option :value="25">25</option>
+                                            <option :value="50">50</option>
+                                            <option :value="100">100</option>
+                                        </select>
+                                        <div class="btn-group btn-group-sm">
+                                            <button type="button" class="btn btn-outline-secondary" :disabled="ifaceSessionPage <= 1 || ifaceSessionsLoading" @click="setIfaceSessionPage(1)">首页</button>
+                                            <button type="button" class="btn btn-outline-secondary" :disabled="ifaceSessionPage <= 1 || ifaceSessionsLoading" @click="setIfaceSessionPage(ifaceSessionPage - 1)">上一页</button>
+                                            <button type="button" class="btn btn-outline-secondary" :disabled="ifaceSessionPage >= ifaceSessionTotalPages || ifaceSessionsLoading" @click="setIfaceSessionPage(ifaceSessionPage + 1)">下一页</button>
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -1621,6 +1709,603 @@
                                             <i class="fas fa-save me-1"></i>保存记录
                                         </button>
                                     </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ==================== 5. 告警与 IP 流量排查 (Alerts & IP Inspector) ==================== -->
+                <div v-show="activeNav === 'alerts'">
+                    <!-- Top KPI Cards -->
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-3">
+                            <div class="dashboard-card">
+                                <div class="card-title"><span>未解决严重/高危告警</span><i class="fas fa-exclamation-triangle text-danger"></i></div>
+                                <div class="kpi-value text-danger">{{ (alertSummary.critical_count + alertSummary.high_count) }} 条</div>
+                                <div class="small mt-1" :style="{color: 'var(--text-muted)'}">Critical: {{ alertSummary.critical_count }} | High: {{ alertSummary.high_count }}</div>
+                            </div>
+                        </div>
+                        <div class="col-md-3">
+                            <div class="dashboard-card">
+                                <div class="card-title"><span>活跃告警总计 (Open+Ack)</span><i class="fas fa-bell text-warning"></i></div>
+                                <div class="kpi-value text-warning">{{ alertSummary.total_active }} 条</div>
+                                <div class="small mt-1" :style="{color: 'var(--text-muted)'}">已确认跟进中: {{ alertSummary.acked_count }} 条</div>
+                            </div>
+                        </div>
+                        <div class="col-md-3">
+                            <div class="dashboard-card">
+                                <div class="card-title"><span>已自动/人工恢复闭合</span><i class="fas fa-check-circle text-success"></i></div>
+                                <div class="kpi-value text-success">{{ alertSummary.resolved_count }} 条</div>
+                                <div class="small mt-1" :style="{color: 'var(--text-muted)'}">历史事件留存 90 天</div>
+                            </div>
+                        </div>
+                        <div class="col-md-3">
+                            <div class="dashboard-card">
+                                <div class="card-title"><span>启用检测策略 / 推送</span><i class="fas fa-shield-alt text-info"></i></div>
+                                <div class="kpi-value text-info">{{ alertRules.filter(r => r.enabled).length }} / {{ alertRules.length }}</div>
+                                <div class="small mt-1" :style="{color: 'var(--text-muted)'}">
+                                    Webhook 推送: <strong :class="notifySettings.enabled ? 'text-success' : 'text-secondary'">{{ notifySettings.enabled ? notifySettings.channel.toUpperCase() : '未启用' }}</strong>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Alert Navigation Tabs -->
+                    <div class="card p-2 mb-3 d-flex flex-wrap flex-row justify-content-between align-items-center gap-2" style="background: var(--bg-card); border-color: var(--border-color);">
+                        <ul class="nav nav-pills" role="tablist">
+                            <li class="nav-item me-2">
+                                <button type="button" class="btn btn-sm" :class="alertSubTab === 'events' ? 'btn-primary' : 'btn-outline-secondary'" @click="alertSubTab = 'events'; fetchAlertSummary()">
+                                    <i class="fas fa-bolt me-1"></i>实时告警事件与线路溯源
+                                    <span v-if="alertSummary.total_active > 0" class="badge bg-danger ms-1">{{ alertSummary.total_active }}</span>
+                                </button>
+                            </li>
+                            <li class="nav-item me-2">
+                                <button type="button" class="btn btn-sm" :class="alertSubTab === 'ip_inspector' ? 'btn-primary' : 'btn-outline-secondary'" @click="alertSubTab = 'ip_inspector'; resizeIpProfileChart()">
+                                    <i class="fas fa-crosshairs me-1"></i>IP 流量速查画像 (键入 IP 即查)
+                                </button>
+                            </li>
+                            <li class="nav-item">
+                                <button type="button" class="btn btn-sm" :class="alertSubTab === 'rules' ? 'btn-primary' : 'btn-outline-secondary'" @click="alertSubTab = 'rules'; fetchAlertRules(); fetchNotifySettings()">
+                                    <i class="fas fa-sliders-h me-1"></i>告警规则与通知渠道 (Webhook)
+                                </button>
+                            </li>
+                        </ul>
+                        <div class="d-flex align-items-center gap-2">
+                            <div class="input-group input-group-sm" style="width: 260px;">
+                                <input type="text" class="form-control font-monospace" v-model="ipProfileQuery.ip" list="ipSuggestDatalist" placeholder="输入内网/外网 IP 回车查流量" @input="fetchIPSuggestions(ipProfileQuery.ip)" @keyup.enter="jumpToIpInspector(ipProfileQuery.ip)">
+                                <button type="button" class="btn btn-info fw-bold" @click="jumpToIpInspector(ipProfileQuery.ip)">
+                                    <i class="fas fa-search me-1"></i>查此 IP
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <datalist id="ipSuggestDatalist">
+                        <option v-for="sug in ipSuggestList" :key="sug.ip" :value="sug.ip">
+                            {{ sug.ip }}{{ sug.hostname ? ' - ' + sug.hostname : '' }}{{ sug.subnet_name ? ' [' + sug.subnet_name + ']' : '' }}
+                        </option>
+                    </datalist>
+
+                    <!-- TAB 1: Alert Events & Line Top Internal IP Attribution -->
+                    <div v-show="alertSubTab === 'events'">
+                        <div class="card p-3 mb-3" style="background: var(--bg-card); border-color: var(--border-color);">
+                            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+                                <div class="btn-group btn-group-sm">
+                                    <button type="button" class="btn" :class="alertStatusFilter === 'ALL' ? 'btn-primary' : 'btn-outline-secondary'" @click="alertStatusFilter = 'ALL'; fetchAlertSummary()">全部事件</button>
+                                    <button type="button" class="btn" :class="alertStatusFilter === 'OPEN' ? 'btn-danger' : 'btn-outline-secondary'" @click="alertStatusFilter = 'OPEN'; fetchAlertSummary()">触发中 (OPEN)</button>
+                                    <button type="button" class="btn" :class="alertStatusFilter === 'ACKED' ? 'btn-warning' : 'btn-outline-secondary'" @click="alertStatusFilter = 'ACKED'; fetchAlertSummary()">已确认 (ACKED)</button>
+                                    <button type="button" class="btn" :class="alertStatusFilter === 'RESOLVED' ? 'btn-success' : 'btn-outline-secondary'" @click="alertStatusFilter = 'RESOLVED'; fetchAlertSummary()">已恢复 (RESOLVED)</button>
+                                </div>
+                                <div class="d-flex gap-2">
+                                    <button type="button" class="btn btn-sm btn-outline-primary" @click="fetchAlertSummary" :disabled="alertsLoading">
+                                        <i class="fas fa-sync-alt me-1" :class="{'fa-spin': alertsLoading}"></i>刷新告警列表
+                                    </button>
+                                    <button v-if="currentUser && currentUser.role === 'admin'" type="button" class="btn btn-sm btn-warning fw-bold" @click="triggerAlertEvaluation" :disabled="alertsLoading">
+                                        <i class="fas fa-play-circle me-1"></i>立即运行全量检测
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div class="d-flex flex-column gap-3">
+                                <div v-for="ev in alertSummary.events" :key="ev.id" class="p-3 rounded border" :style="{background: 'var(--bg-body)', borderColor: ev.status === 'RESOLVED' ? 'var(--border-color)' : (ev.severity === 'CRITICAL' ? '#ef4444' : '#f59e0b')}">
+                                    <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
+                                        <div>
+                                            <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                                                <span class="badge" :class="ev.severity === 'CRITICAL' ? 'bg-danger' : (ev.severity === 'HIGH' ? 'bg-warning text-dark' : 'bg-info text-dark')">{{ ev.severity }}</span>
+                                                <span class="badge" :class="ev.status === 'OPEN' ? 'bg-danger-subtle text-danger border border-danger' : (ev.status === 'ACKED' ? 'bg-warning-subtle text-warning border border-warning' : 'bg-success-subtle text-success border border-success')">{{ ev.status }}</span>
+                                                <span class="badge bg-secondary font-monospace">{{ ev.type }}</span>
+                                                <strong :style="{color: 'var(--text-main)'}">{{ ev.title }}</strong>
+                                            </div>
+                                            <div class="small mb-1" :style="{color: 'var(--text-muted)'}">
+                                                <span class="me-3"><i class="fas fa-tag me-1"></i>策略: <b>{{ ev.rule_name }}</b></span>
+                                                <span class="me-3"><i class="fas fa-server me-1"></i>对象: <b class="font-monospace">{{ ev.source }}</b></span>
+                                                <span class="me-3"><i class="fas fa-tachometer-alt me-1"></i>当前指标: <strong class="text-warning">{{ Number(ev.metric_value).toFixed(2) }} {{ ev.unit }}</strong> (阈值 {{ Number(ev.threshold_value).toFixed(2) }} {{ ev.unit }})</span>
+                                                <span><i class="fas fa-history me-1"></i>命中 {{ ev.hit_count }} 次 | 最近: {{ ev.last_seen }}</span>
+                                            </div>
+                                            <div class="small" :style="{color: 'var(--text-main)'}">{{ ev.description }}</div>
+                                            <div v-if="ev.acked_by || ev.resolved_at" class="small mt-1 text-info">
+                                                <span v-if="ev.acked_by"><i class="fas fa-user-check me-1"></i>已由 {{ ev.acked_by }} 于 {{ ev.acked_at }} 确认 ({{ ev.ack_note || '已介入排查' }})</span>
+                                                <span v-if="ev.resolved_at" class="ms-3 text-success"><i class="fas fa-check-double me-1"></i>恢复时间: {{ ev.resolved_at }}</span>
+                                            </div>
+                                        </div>
+
+                                        <div v-if="currentUser && currentUser.role === 'admin'" class="d-flex gap-1">
+                                            <button v-if="ev.status === 'OPEN'" type="button" class="btn btn-xs btn-outline-warning px-2 py-1" @click="updateAlertStatus(ev.id, 'ACKED')">
+                                                <i class="fas fa-check me-1"></i>确认已知晓
+                                            </button>
+                                            <button v-if="ev.status !== 'RESOLVED'" type="button" class="btn btn-xs btn-outline-success px-2 py-1" @click="updateAlertStatus(ev.id, 'RESOLVED')">
+                                                <i class="fas fa-check-double me-1"></i>标记恢复
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <!-- Highlighted Culprit Top Internal IPs -->
+                                    <div v-if="ev.top_internal_ips && ev.top_internal_ips.length > 0" class="mt-2 p-2 rounded" style="background: rgba(14, 165, 233, 0.08); border: 1px solid rgba(14, 165, 233, 0.25);">
+                                        <div class="small fw-bold text-info mb-2 d-flex justify-content-between align-items-center">
+                                            <span><i class="fas fa-crosshairs me-1"></i>告警溯源 · 该线路占用流量最大的内网 IP (点击可直接查看完整流量详情)</span>
+                                        </div>
+                                        <div class="table-responsive">
+                                            <table class="table table-sm top-table align-middle mb-0" style="font-size: 0.82rem;">
+                                                <thead>
+                                                    <tr :style="{color: 'var(--text-muted)'}">
+                                                        <th style="width: 50px;">排名</th>
+                                                        <th>内网 IP / 主机名</th>
+                                                        <th>所属业务网段</th>
+                                                        <th class="text-end">实时速率</th>
+                                                        <th class="text-end">窗口流量 (收/发)</th>
+                                                        <th style="width: 150px;">占线路比</th>
+                                                        <th>主要交互对端</th>
+                                                        <th class="text-end" style="width: 110px;">操作</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    <tr v-for="(tip, tIdx) in ev.top_internal_ips" :key="tip.ip">
+                                                        <td><span class="badge" :class="tIdx === 0 ? 'bg-danger' : 'bg-secondary'">#{{ tIdx + 1 }}</span></td>
+                                                        <td>
+                                                            <strong class="font-monospace text-info cursor-pointer" @click="jumpToIpInspector(tip.ip, ev.exporter_ip)">{{ tip.ip }}</strong>
+                                                            <span v-if="tip.hostname" class="small ms-1 fw-bold" :style="{color: 'var(--text-main)'}">({{ tip.hostname }})</span>
+                                                        </td>
+                                                        <td><span class="badge bg-primary-subtle text-primary border border-primary">{{ tip.subnet_name || '内网终端' }}</span></td>
+                                                        <td class="text-end font-monospace fw-bold text-warning">{{ tip.formatted_rate }}</td>
+                                                        <td class="text-end font-monospace">
+                                                            {{ tip.formatted_bytes }}
+                                                            <span class="small d-block" :style="{color: 'var(--text-muted)', fontSize: '0.72rem'}">收 {{ formatBytes(tip.rx_bytes) }} / 发 {{ formatBytes(tip.tx_bytes) }}</span>
+                                                        </td>
+                                                        <td>
+                                                            <div class="d-flex align-items-center gap-1">
+                                                                <div class="progress flex-grow-1" style="height: 6px;">
+                                                                    <div class="progress-bar" :class="tIdx === 0 ? 'bg-danger' : 'bg-info'" :style="{width: Math.min(tip.share_pct, 100) + '%'}"></div>
+                                                                </div>
+                                                                <span class="font-monospace small">{{ tip.share_pct }}%</span>
+                                                            </div>
+                                                        </td>
+                                                        <td class="font-monospace small text-truncate" style="max-width: 180px;" :title="tip.top_peers_summary">{{ tip.top_peers_summary || '--' }}</td>
+                                                        <td class="text-end">
+                                                            <button type="button" class="btn btn-xs btn-info py-0 px-2 fw-bold" @click="jumpToIpInspector(tip.ip, ev.exporter_ip)">
+                                                                <i class="fas fa-chart-line me-1"></i>查看画像
+                                                            </button>
+                                                        </td>
+                                                    </tr>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div v-if="!alertsLoading && (!alertSummary.events || alertSummary.events.length === 0)" class="text-center py-5" :style="{color: 'var(--text-muted)'}">
+                                    <i class="fas fa-shield-alt fa-3x text-success mb-2"></i>
+                                    <div class="fw-bold">当前筛选下暂无告警事件，网络线路与设备采集运行平稳</div>
+                                    <div class="small mt-1">您可切换至【IP 流量速查画像】直接键入任意 IP 地址查看其流量状况，或在【告警规则与通知渠道】配置线路利用率与 Webhook 推送。</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- TAB 2: Direct IP Traffic Profile Inspector -->
+                    <div v-show="alertSubTab === 'ip_inspector'">
+                        <!-- Search & Time Filter Bar -->
+                        <div class="filter-card mb-3">
+                            <div class="row g-2 align-items-end">
+                                <div class="col-md-4">
+                                    <label class="small fw-bold" :style="{color: 'var(--text-muted)'}">输入待排查 IP 地址 (支持输入主机名/IP 片段自动提示)</label>
+                                    <div class="input-group input-group-sm">
+                                        <span class="input-group-text"><i class="fas fa-laptop-code text-info"></i></span>
+                                        <input type="text" class="form-control font-monospace" v-model="ipProfileQuery.ip" list="ipSuggestDatalist" placeholder="例如 10.40.6.86" @input="fetchIPSuggestions(ipProfileQuery.ip)" @keyup.enter="queryIPProfile">
+                                    </div>
+                                </div>
+                                <div class="col-md-3">
+                                    <label class="small fw-bold" :style="{color: 'var(--text-muted)'}">限定采集设备 (可选)</label>
+                                    <select class="form-select form-select-sm" v-model="ipProfileQuery.exporter_ip" @change="ipProfileQuery.ip && queryIPProfile()">
+                                        <option value="">全网全部设备 (All Exporters)</option>
+                                        <option v-for="dev in exporterList" :key="dev.exporter_ip" :value="dev.exporter_ip">{{ dev.device_name }} ({{ dev.exporter_ip }})</option>
+                                    </select>
+                                </div>
+                                <div class="col-md-3">
+                                    <label class="small fw-bold" :style="{color: 'var(--text-muted)'}">查询时间窗口</label>
+                                    <div class="btn-group btn-group-sm w-100">
+                                        <button type="button" class="btn" :class="ipProfileTimePreset === '15m' ? 'btn-primary' : 'btn-outline-secondary'" @click="setIpProfilePreset('15m')">15m</button>
+                                        <button type="button" class="btn" :class="ipProfileTimePreset === '1h' ? 'btn-primary' : 'btn-outline-secondary'" @click="setIpProfilePreset('1h')">1h</button>
+                                        <button type="button" class="btn" :class="ipProfileTimePreset === '6h' ? 'btn-primary' : 'btn-outline-secondary'" @click="setIpProfilePreset('6h')">6h</button>
+                                        <button type="button" class="btn" :class="ipProfileTimePreset === '24h' ? 'btn-primary' : 'btn-outline-secondary'" @click="setIpProfilePreset('24h')">24h</button>
+                                        <button type="button" class="btn" :class="ipProfileTimePreset === '7d' ? 'btn-primary' : 'btn-outline-secondary'" @click="setIpProfilePreset('7d')">7d</button>
+                                        <button type="button" class="btn" :class="ipProfileTimePreset === '30d' ? 'btn-primary' : 'btn-outline-secondary'" @click="setIpProfilePreset('30d')">30d</button>
+                                    </div>
+                                </div>
+                                <div class="col-md-2">
+                                    <button type="button" class="btn btn-sm btn-primary w-100 fw-bold" @click="queryIPProfile" :disabled="ipProfileLoading">
+                                        <i class="fas fa-search me-1" :class="{'fa-spin': ipProfileLoading}"></i>立即查询画像
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div v-if="ipProfileError" class="alert alert-danger py-2 px-3 small mb-3">
+                            <i class="fas fa-exclamation-circle me-1"></i>{{ ipProfileError }}
+                        </div>
+
+                        <div v-if="ipProfileData">
+                            <div v-if="ipProfileData.multi_exporter_notice" class="alert alert-warning py-2 px-3 small mb-3 d-flex align-items-center justify-content-between gap-2 flex-wrap">
+                                <div><i class="fas fa-exclamation-triangle me-1"></i>{{ ipProfileData.multi_exporter_notice }}</div>
+                                <span class="badge bg-warning text-dark font-monospace">跨 {{ ipProfileData.multi_exporter_count }} 台设备叠加视角</span>
+                            </div>
+
+                            <!-- IP Identity & KPIs -->
+                            <div class="row g-3 mb-3">
+                                <div class="col-md-4">
+                                    <div class="dashboard-card">
+                                        <div class="card-title"><span>目标主机身份识别</span><i class="fas fa-id-card text-info"></i></div>
+                                        <div class="kpi-value font-monospace text-info" style="font-size: 1.35rem;">{{ ipProfileData.ip }}</div>
+                                        <div class="small mt-1 d-flex flex-wrap gap-1">
+                                            <span v-if="ipProfileData.hostname" class="badge bg-info text-dark">{{ ipProfileData.hostname }} ({{ ipProfileData.host_source || 'DNS' }})</span>
+                                            <span class="badge" :class="ipProfileData.is_internal ? 'bg-success' : 'bg-secondary'">{{ ipProfileData.is_internal ? '内网主机' : '外网/公网地址' }}</span>
+                                            <span v-if="ipProfileData.subnet_name" class="badge bg-primary">{{ ipProfileData.subnet_name }}</span>
+                                            <span v-if="ipProfileData.department" class="badge bg-secondary">{{ ipProfileData.department }}</span>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="col-md-4">
+                                    <div class="dashboard-card">
+                                        <div class="card-title"><span>期间双向累计流量 (Bytes/大B)</span><i class="fas fa-database text-primary"></i></div>
+                                        <div class="kpi-value text-primary">{{ ipProfileData.formatted_total }}</div>
+                                        <div class="small mt-1 font-monospace" :style="{color: 'var(--text-muted)'}">
+                                            下载(Rx): <strong class="text-success">{{ ipProfileData.formatted_rx }}</strong> | 上传(Tx): <strong class="text-info">{{ ipProfileData.formatted_tx }}</strong>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="col-md-4">
+                                    <div class="dashboard-card">
+                                        <div class="card-title">
+                                            <span>平均 / 峰值带宽速率 <span class="badge ms-1" :class="ipChartUnit === 'Bps' ? 'bg-info text-dark' : 'bg-secondary'">{{ ipChartUnit === 'Bps' ? 'B/s 大B' : 'bps 小b' }}</span></span>
+                                            <i class="fas fa-tachometer-alt text-warning"></i>
+                                        </div>
+                                        <div class="kpi-value text-warning">{{ formatRateValue(ipProfileData.peak_total_bps, ipChartUnit) }} <span class="small fs-6 text-secondary">(Peak)</span></div>
+                                        <div class="small mt-1 font-monospace" :style="{color: 'var(--text-muted)'}">
+                                            均值: {{ formatRateValue(ipProfileData.avg_total_bps, ipChartUnit) }}
+                                            <span v-if="ipChartUnit === 'bps'">(≈ {{ formatRateValue(ipProfileData.peak_total_bps, 'Bps') }})</span>
+                                            <span v-else>(≈ {{ formatRateValue(ipProfileData.peak_total_bps, 'bps') }})</span>
+                                            | {{ Number(ipProfileData.query_time_ms).toFixed(1) }} ms
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- IP Directional Trend Chart -->
+                            <div class="dashboard-card mb-3">
+                                <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
+                                    <span>
+                                        <i class="fas fa-chart-area text-info me-2"></i>IP [{{ ipProfileData.ip }}] 双向带宽走势图 (上传 Tx vs 下载 Rx)
+                                        <small class="ms-2 fw-normal" :style="{color: 'var(--text-muted)'}">单位: <strong>{{ ipChartUnit === 'Bps' ? 'B/s (大B, 1 MB/s = 8 Mbps)' : 'bps (小b, 1 Mbps = 0.125 MB/s)' }}</strong></small>
+                                    </span>
+                                    <div class="d-flex align-items-center gap-2">
+                                        <div class="btn-group btn-group-sm" role="group" aria-label="速率单位切换">
+                                            <button type="button" class="btn py-0 px-2" :class="ipChartUnit === 'bps' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setIpChartUnit('bps')">bps (小b)</button>
+                                            <button type="button" class="btn py-0 px-2" :class="ipChartUnit === 'Bps' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setIpChartUnit('Bps')">B/s (大B)</button>
+                                        </div>
+                                        <span class="badge bg-secondary font-monospace">{{ ipProfileData.data_source }}</span>
+                                    </div>
+                                </div>
+                                <div id="ipProfileTrendChart" class="chart-container" style="height: 290px;"></div>
+                            </div>
+
+                            <!-- 3-Column Breakdown: Interfaces / Peers / Apps -->
+                            <div class="row g-3 mb-3">
+                                <div class="col-lg-4">
+                                    <div class="dashboard-card h-100">
+                                        <div class="card-title d-flex justify-content-between align-items-center gap-2">
+                                            <span><i class="fas fa-ethernet text-warning me-1"></i>流经设备线路分布 <small class="fw-normal" :style="{color: 'var(--text-muted)'}">(点击隔离单机)</small></span>
+                                            <button v-if="ipProfileQuery.exporter_ip" type="button" class="btn btn-xs btn-outline-info py-0 px-2" style="font-size: 0.72rem;" @click="selectIpProfileExporter('')">恢复全网</button>
+                                        </div>
+                                        <div class="table-responsive" style="max-height: 260px;">
+                                            <table class="table table-sm top-table align-middle mb-0" style="font-size: 0.8rem;">
+                                                <thead>
+                                                    <tr :style="{color: 'var(--text-muted)'}"><th>设备 / 接口</th><th class="text-end">均值速率</th><th class="text-end">流量 (占比)</th></tr>
+                                                </thead>
+                                                <tbody>
+                                                    <tr v-for="ifc in (ipProfileData.top_interfaces || [])" :key="ifc.exporter_ip + '-' + ifc.if_index"
+                                                        :class="{'table-active': ipProfileQuery.exporter_ip === ifc.exporter_ip}"
+                                                        style="cursor: pointer;"
+                                                        :title="ipProfileQuery.exporter_ip === ifc.exporter_ip ? '点击取消单机隔离并恢复全网设备视角' : '点击仅查看设备 ' + ifc.exporter_ip + ' 的 1x 精确带宽'"
+                                                        @click="selectIpProfileExporter(ifc.exporter_ip)">
+                                                        <td>
+                                                            <div class="fw-bold text-truncate" style="max-width: 150px;" :title="ifc.device_name">
+                                                                {{ ifc.device_name }}
+                                                                <span v-if="ipProfileQuery.exporter_ip === ifc.exporter_ip" class="badge bg-info text-dark ms-1">已隔离</span>
+                                                            </div>
+                                                            <div class="small font-monospace text-info">{{ ifc.if_name }} · {{ ifc.exporter_ip }}</div>
+                                                        </td>
+                                                        <td class="text-end font-monospace text-warning">{{ formatRateValue(ifc.avg_bps, ipChartUnit) }}</td>
+                                                        <td class="text-end font-monospace">{{ ifc.formatted_bytes }} <span class="text-muted">({{ ifc.percentage }}%)</span></td>
+                                                    </tr>
+                                                    <tr v-if="!ipProfileData.top_interfaces || ipProfileData.top_interfaces.length === 0">
+                                                        <td colspan="3" class="text-center py-3 text-muted">暂无接口分布数据</td>
+                                                    </tr>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="col-lg-4">
+                                    <div class="dashboard-card h-100">
+                                        <div class="card-title"><span><i class="fas fa-exchange-alt text-success me-1"></i>Top 通信对端 IP (点击下钻)</span></div>
+                                        <div class="table-responsive" style="max-height: 260px;">
+                                            <table class="table table-sm top-table align-middle mb-0" style="font-size: 0.8rem;">
+                                                <thead>
+                                                    <tr :style="{color: 'var(--text-muted)'}"><th>对端 IP / 应用</th><th class="text-end">传输量</th><th class="text-end">占比</th></tr>
+                                                </thead>
+                                                <tbody>
+                                                    <tr v-for="p in (ipProfileData.top_peers || [])" :key="p.peer_ip">
+                                                        <td>
+                                                            <span class="font-monospace fw-bold text-info cursor-pointer" @click="jumpToIpInspector(p.peer_ip, ipProfileQuery.exporter_ip)" title="点击查看此对端 IP 的流量画像">{{ p.peer_ip }}</span>
+                                                            <span v-if="p.peer_hostname" class="small d-block text-truncate" style="max-width: 150px;">{{ p.peer_hostname }}</span>
+                                                            <span class="badge bg-secondary" style="font-size: 0.65rem;">{{ p.top_app }} ({{ p.top_port }})</span>
+                                                        </td>
+                                                        <td class="text-end font-monospace">{{ p.formatted_bytes }}</td>
+                                                        <td class="text-end font-monospace text-warning">{{ p.percentage }}%</td>
+                                                    </tr>
+                                                    <tr v-if="!ipProfileData.top_peers || ipProfileData.top_peers.length === 0">
+                                                        <td colspan="3" class="text-center py-3 text-muted">暂无对端通信记录</td>
+                                                    </tr>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="col-lg-4">
+                                    <div class="dashboard-card h-100">
+                                        <div class="card-title"><span><i class="fas fa-cubes text-primary me-1"></i>Top 应用 / 协议端口</span></div>
+                                        <div class="table-responsive" style="max-height: 260px;">
+                                            <table class="table table-sm top-table align-middle mb-0" style="font-size: 0.8rem;">
+                                                <thead>
+                                                    <tr :style="{color: 'var(--text-muted)'}"><th>协议 / 应用</th><th class="text-end">流量</th><th class="text-end">占比</th></tr>
+                                                </thead>
+                                                <tbody>
+                                                    <tr v-for="a in (ipProfileData.top_apps || [])" :key="a.proto + '-' + a.port">
+                                                        <td>
+                                                            <span class="badge bg-primary me-1">{{ a.proto }}</span>
+                                                            <strong>{{ a.app_name }}</strong>
+                                                            <span class="small text-muted ms-1 font-monospace">:{{ a.port }}</span>
+                                                        </td>
+                                                        <td class="text-end font-monospace">{{ a.formatted_bytes }}</td>
+                                                        <td class="text-end font-monospace text-info">{{ a.percentage }}%</td>
+                                                    </tr>
+                                                    <tr v-if="!ipProfileData.top_apps || ipProfileData.top_apps.length === 0">
+                                                        <td colspan="3" class="text-center py-3 text-muted">暂无应用分布数据</td>
+                                                    </tr>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Recent Sessions Table for This IP -->
+                            <div class="dashboard-card">
+                                <div class="card-title d-flex justify-content-between align-items-center flex-wrap gap-2">
+                                    <span><i class="fas fa-list text-success me-1"></i>该 IP 最近大流量会话明细 (Top 30)</span>
+                                    <div class="d-flex align-items-center gap-2">
+                                        <span v-if="ipProfileData.sessions_notice" class="badge bg-warning text-dark small">{{ ipProfileData.sessions_notice }}</span>
+                                        <button type="button" class="btn btn-sm btn-outline-success py-0 px-2" @click="exportIpProfileSessionsCSV" :disabled="!ipProfileData.recent_sessions || ipProfileData.recent_sessions.length === 0">
+                                            <i class="fas fa-file-csv me-1"></i>导出 CSV
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="table-responsive" style="max-height: 360px;">
+                                    <table class="table table-sm top-table align-middle mb-0" style="font-size: 0.82rem;">
+                                        <thead>
+                                            <tr :style="{color: 'var(--text-muted)'}">
+                                                <th>方向</th>
+                                                <th style="cursor: pointer;" @click="toggleIpSessionSort('src_ip')">源 IP:端口</th>
+                                                <th style="cursor: pointer;" @click="toggleIpSessionSort('dst_ip')">目的 IP:端口</th>
+                                                <th>协议/应用</th>
+                                                <th class="text-end" style="cursor: pointer;" @click="toggleIpSessionSort('bps')">速率</th>
+                                                <th class="text-end" style="cursor: pointer;" @click="toggleIpSessionSort('bytes')">流量</th>
+                                                <th class="text-end" style="cursor: pointer;" @click="toggleIpSessionSort('last_switched')">时间</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <tr v-for="(s, sIdx) in sortedIpRecentSessions" :key="sIdx">
+                                                <td>
+                                                    <span class="badge" :class="s.direction === 'outbound' ? 'bg-info text-dark' : 'bg-success'">{{ s.direction === 'outbound' ? '主动发出 Tx' : '被动接收 Rx' }}</span>
+                                                </td>
+                                                <td class="font-monospace">{{ s.src_hostname ? s.src_hostname + ' (' + s.src_ip + ')' : s.src_ip }}:{{ s.src_port }}</td>
+                                                <td class="font-monospace">{{ s.dst_hostname ? s.dst_hostname + ' (' + s.dst_ip + ')' : s.dst_ip }}:{{ s.dst_port }}</td>
+                                                <td><span class="badge bg-secondary me-1">{{ s.proto }}</span>{{ s.app_name }}</td>
+                                                <td class="text-end font-monospace text-warning">{{ s.formatted_rate }}</td>
+                                                <td class="text-end font-monospace fw-bold text-info">{{ s.formatted_bytes }}</td>
+                                                <td class="text-end small font-monospace text-muted">{{ s.last_switched }}</td>
+                                            </tr>
+                                            <tr v-if="!ipProfileData.recent_sessions || ipProfileData.recent_sessions.length === 0">
+                                                <td colspan="7" class="text-center py-3 text-muted">该时间窗内无匹配会话明细</td>
+                                            </tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div v-else-if="!ipProfileLoading" class="card p-5 text-center" style="background: var(--bg-card); border-color: var(--border-color); color: var(--text-muted);">
+                            <i class="fas fa-crosshairs fa-3x text-info mb-2"></i>
+                            <div class="fw-bold">键入任意内网或公网 IP 地址（或从告警列表点击 Top 内网 IP）</div>
+                            <div class="small mt-1">即可一键洞察该 IP 的双向带宽曲线、流经线路接口、通信对端排名、应用协议及 Top 30 明细流会话</div>
+                        </div>
+                    </div>
+
+                    <!-- TAB 3: Alert Rules & Webhook Notification Settings -->
+                    <div v-show="alertSubTab === 'rules'">
+                        <div class="row g-3">
+                            <!-- Left: Alert Rules List & Editor -->
+                            <div class="col-lg-8">
+                                <div class="card p-3 mb-3" style="background: var(--bg-card); border-color: var(--border-color);">
+                                    <div class="d-flex justify-content-between align-items-center mb-3">
+                                        <h6 class="fw-bold mb-0 text-primary"><i class="fas fa-list-check me-2"></i>实用告警策略管理 (重启持久化生效)</h6>
+                                        <button v-if="currentUser && currentUser.role === 'admin'" type="button" class="btn btn-sm btn-primary" @click="openNewAlertRuleForm">
+                                            <i class="fas fa-plus me-1"></i>新增专线定制规则
+                                        </button>
+                                    </div>
+
+                                    <!-- Inline Rule Editor Form (when editing/adding) -->
+                                    <div v-if="showRuleEditor" class="p-3 mb-3 rounded border" style="background: var(--bg-body); border-color: var(--border-color);">
+                                        <h6 class="small fw-bold text-info mb-2">{{ editingAlertRule.id ? '编辑规则: ' + editingAlertRule.name : '新增告警规则' }}</h6>
+                                        <div class="row g-2">
+                                            <div class="col-md-4">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">规则名称</label>
+                                                <input type="text" class="form-control form-control-sm" v-model="editingAlertRule.name" placeholder="如 WAN1 出口专线高负载">
+                                            </div>
+                                            <div class="col-md-4">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">检测类型</label>
+                                                <select class="form-select form-select-sm" v-model="editingAlertRule.rule_type" :disabled="editingAlertRule.id && editingAlertRule.id.startsWith('builtin-')">
+                                                    <option value="BANDWIDTH_UTILIZATION">线路带宽利用率 / 速率超限</option>
+                                                    <option value="TRAFFIC_SPIKE">突发流量 24h 基线偏离</option>
+                                                    <option value="PORT_SCAN_ATTACK">单源端口扫描渗透</option>
+                                                    <option value="DEVICE_SILENCE">单设备断流静默检测</option>
+                                                </select>
+                                            </div>
+                                            <div class="col-md-4">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">监测方向</label>
+                                                <select class="form-select form-select-sm" v-model="editingAlertRule.direction">
+                                                    <option value="max">入向/出向任一超限 (推荐)</option>
+                                                    <option value="inbound">仅入向 (Rx)</option>
+                                                    <option value="outbound">仅出向 (Tx)</option>
+                                                    <option value="total">双向合计</option>
+                                                </select>
+                                            </div>
+                                            <div class="col-md-3">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">限定设备 IP (空=全网)</label>
+                                                <input type="text" class="form-control form-control-sm font-monospace" v-model="editingAlertRule.exporter_ip" placeholder="全部设备留空">
+                                            </div>
+                                            <div class="col-md-2">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">接口 IfIndex (0=全口)</label>
+                                                <input type="number" class="form-control form-control-sm" v-model.number="editingAlertRule.if_index" min="0">
+                                            </div>
+                                            <div class="col-md-2">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">告警阈值 ({{ editingAlertRule.metric_unit }})</label>
+                                                <input type="number" step="0.1" class="form-control form-control-sm" v-model.number="editingAlertRule.warning_threshold">
+                                            </div>
+                                            <div class="col-md-2">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">严重阈值 ({{ editingAlertRule.metric_unit }})</label>
+                                                <input type="number" step="0.1" class="form-control form-control-sm" v-model.number="editingAlertRule.critical_threshold">
+                                            </div>
+                                            <div class="col-md-3">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">底噪门槛 (Mbps) / 冷却(m)</label>
+                                                <div class="input-group input-group-sm">
+                                                    <input type="number" class="form-control" v-model.number="editingAlertRule.min_baseline_mbps" title="最小触发底噪 Mbps" placeholder="底噪Mbps">
+                                                    <input type="number" class="form-control" v-model.number="editingAlertRule.cooldown_minutes" title="通知冷却分钟" placeholder="冷却m">
+                                                </div>
+                                            </div>
+                                            <div class="col-md-8">
+                                                <label class="small" :style="{color: 'var(--text-muted)'}">排除白名单 IP/CIDR (逗号分隔，例如安全扫描器 10.3.10.50)</label>
+                                                <input type="text" class="form-control form-control-sm font-monospace" v-model="editingAlertRule.ignore_cidrs" placeholder="可选，如 10.3.10.50,10.3.251.0/24">
+                                            </div>
+                                            <div class="col-md-4 d-flex align-items-end justify-content-end gap-2">
+                                                <button type="button" class="btn btn-sm btn-secondary" @click="showRuleEditor = false">取消</button>
+                                                <button type="button" class="btn btn-sm btn-primary fw-bold" @click="saveAlertRule" :disabled="configLoading">保存并启用</button>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Rules Table -->
+                                    <div class="table-responsive">
+                                        <table class="table table-sm top-table align-middle mb-0" style="font-size: 0.84rem;">
+                                            <thead>
+                                                <tr :style="{color: 'var(--text-muted)'}">
+                                                    <th>状态</th><th>策略名称 & 作用范围</th><th>阈值 (Warn / Crit)</th><th>防抖/冷却</th><th class="text-end">操作</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <tr v-for="r in alertRules" :key="r.id">
+                                                    <td>
+                                                        <div class="form-check form-switch mb-0">
+                                                            <input class="form-check-input" type="checkbox" :checked="r.enabled" :disabled="!currentUser || currentUser.role !== 'admin'" @change="toggleAlertRuleEnabled(r)">
+                                                        </div>
+                                                    </td>
+                                                    <td>
+                                                        <div class="fw-bold">{{ r.name }}</div>
+                                                        <div class="small text-muted">{{ r.description }}</div>
+                                                        <div class="small font-monospace text-info" v-if="r.exporter_ip">设备: {{ r.exporter_ip }} {{ r.if_index > 0 ? '/ If #' + r.if_index : '' }}</div>
+                                                    </td>
+                                                    <td class="font-monospace">
+                                                        <span class="text-warning">{{ r.warning_threshold }}</span> / <span class="text-danger fw-bold">{{ r.critical_threshold }}</span> {{ r.metric_unit }}
+                                                        <div class="small text-muted" v-if="r.min_baseline_mbps > 0">底噪 >= {{ r.min_baseline_mbps }} Mbps</div>
+                                                    </td>
+                                                    <td class="small font-monospace">连击 {{ r.duration_checks }} 次<br/>冷却 {{ r.cooldown_minutes }}m</td>
+                                                    <td class="text-end">
+                                                        <button v-if="currentUser && currentUser.role === 'admin'" type="button" class="btn btn-xs btn-outline-primary py-0 px-2 me-1" @click="editAlertRule(r)">编辑</button>
+                                                        <button v-if="currentUser && currentUser.role === 'admin' && !r.id.startsWith('builtin-')" type="button" class="btn btn-xs btn-outline-danger py-0 px-2" @click="deleteAlertRule(r.id)">删除</button>
+                                                    </td>
+                                                </tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Right: Webhook Notification Settings -->
+                            <div class="col-lg-4">
+                                <div class="card p-3 h-100" style="background: var(--bg-card); border-color: var(--border-color);">
+                                    <h6 class="fw-bold text-info mb-3"><i class="fas fa-paper-plane me-2"></i>多渠道通知推送 (Webhook)</h6>
+                                    <div class="form-check form-switch mb-3">
+                                        <input class="form-check-input" type="checkbox" id="chkNotifyEnabled" v-model="notifySettings.enabled" :disabled="!currentUser || currentUser.role !== 'admin'">
+                                        <label class="form-check-label small fw-bold" for="chkNotifyEnabled">启用实时告警推送</label>
+                                    </div>
+                                    <div class="mb-2">
+                                        <label class="small fw-bold" :style="{color: 'var(--text-muted)'}">推送通道格式</label>
+                                        <select class="form-select form-select-sm" v-model="notifySettings.channel">
+                                            <option value="wecom">企业微信群机器人 (WeCom Markdown)</option>
+                                            <option value="feishu">飞书群机器人 (Feishu Card)</option>
+                                            <option value="dingtalk">钉钉群机器人 (DingTalk Markdown)</option>
+                                            <option value="slack">Slack Incoming Webhook</option>
+                                            <option value="webhook">通用标准 JSON Webhook</option>
+                                        </select>
+                                    </div>
+                                    <div class="mb-2">
+                                        <label class="small fw-bold" :style="{color: 'var(--text-muted)'}">Webhook 接收地址 (URL)</label>
+                                        <input type="text" class="form-control form-control-sm font-monospace" v-model="notifySettings.webhook_url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...">
+                                    </div>
+                                    <div class="mb-2">
+                                        <label class="small fw-bold" :style="{color: 'var(--text-muted)'}">加签密钥 / Bearer Token (可选)</label>
+                                        <input type="password" class="form-control form-control-sm font-monospace" v-model="notifySettings.webhook_secret" placeholder="钉钉/飞书加签 Secret 或 Bearer Token">
+                                    </div>
+                                    <div class="form-check mb-3">
+                                        <input class="form-check-input" type="checkbox" id="chkNotifyResolve" v-model="notifySettings.notify_on_resolve">
+                                        <label class="form-check-label small" for="chkNotifyResolve">线路/设备恢复正常时也推送恢复通知</label>
+                                    </div>
+
+                                    <div v-if="notifyTestMsg" class="alert py-2 px-2 small mb-2" :class="notifyTestSuccess ? 'alert-success' : 'alert-danger'">
+                                        {{ notifyTestMsg }}
+                                    </div>
+
+                                    <div v-if="currentUser && currentUser.role === 'admin'" class="d-flex gap-2">
+                                        <button type="button" class="btn btn-sm btn-primary flex-fill" @click="saveNotifySettings" :disabled="notifySaving">
+                                            <i class="fas fa-save me-1"></i>保存推送配置
+                                        </button>
+                                        <button type="button" class="btn btn-sm btn-outline-info" @click="testNotifySettings" :disabled="notifyTesting">
+                                            <i class="fas fa-vial me-1"></i>测试推送
+                                        </button>
+                                    </div>
+                                    <div class="small mt-2 text-muted">推送报文默认自带：告警线路 + 利用率/速率 + **占用最大的 Top 3 内网 IP 及主机名**。</div>
                                 </div>
                             </div>
                         </div>
@@ -2432,6 +3117,11 @@
                             <label class="form-label small fw-bold" :style="{color: 'var(--text-muted)'}">运维负责团队 / 联系人</label>
                             <input type="text" class="form-control form-control-sm" v-model="editingDevice.admin" placeholder="如: 网络运维组 - 王工 (ext. 8820)">
                         </div>
+                        <div class="col-md-6">
+                            <label class="form-label small fw-bold" :style="{color: 'var(--text-muted)'}">NetFlow/sFlow 采样率倍率 (0=自动提取报文)</label>
+                            <input type="number" class="form-control form-control-sm font-monospace" v-model.number="editingDevice.sampling_rate" min="0" placeholder="0=自动识别; 1=1:1不放大; 如500=1:500">
+                            <div class="form-text small" :style="{color: 'var(--text-muted)'}">若 FortiGate/交换机配置了 1:500 采样流且未携带采样选项模板，请填入 500。</div>
+                        </div>
                         <div class="col-12">
                             <label class="form-label small fw-bold" :style="{color: 'var(--text-muted)'}">设备描述 / 业务用途说明</label>
                             <textarea class="form-control form-control-sm" rows="2" v-model="editingDevice.description" placeholder="记录设备的主要业务承载、冗余状态或维护说明"></textarea>
@@ -2537,7 +3227,7 @@
             return response;
         };
 
-        const { createApp, ref, computed, onMounted, nextTick, watch } = Vue;
+        const { createApp, ref, computed, onMounted, onUnmounted, nextTick, watch } = Vue;
 
         function escapeHtml(val) {
             return String(val ?? '')
@@ -2587,6 +3277,12 @@
                 const isDark = ref(localStorage.getItem('netflow_theme') !== 'light');
                 const timePreset = ref("24h");
                 const topDim = ref("ip");
+                const topIpMode = ref("src");
+                const trendCompare = ref("");
+                const trendCompareLabel = ref("");
+                const trendCompareVolumeFormatted = ref("");
+                const autoRefreshSec = ref(0);
+                let autoRefreshTimer = null;
                 const dataSourceLabel = ref("flows_raw (High Precision)");
                 const lastRefreshTime = ref("");
 
@@ -2639,10 +3335,75 @@
                     device_type: 'Switch',
                     location: '',
                     admin: '',
+                    sampling_rate: 0,
                     description: ''
                 });
                 const isNewDevice = ref(false);
                 let deviceEditModalInstance = null;
+
+                // Alerts Center & IP Traffic Inspector States
+                const alertSubTab = ref('events'); // 'events', 'ip_inspector', 'rules'
+                const alertStatusFilter = ref('ALL');
+                const alertsLoading = ref(false);
+                const alertSummary = ref({
+                    total_active: 0,
+                    critical_count: 0,
+                    high_count: 0,
+                    medium_count: 0,
+                    acked_count: 0,
+                    resolved_count: 0,
+                    events: []
+                });
+                const alertRules = ref([]);
+                const showRuleEditor = ref(false);
+                const editingAlertRule = ref({
+                    id: '',
+                    name: '',
+                    rule_type: 'BANDWIDTH_UTILIZATION',
+                    enabled: true,
+                    exporter_ip: '',
+                    if_index: 0,
+                    direction: 'max',
+                    metric_unit: 'percent',
+                    warning_threshold: 70,
+                    critical_threshold: 85,
+                    min_baseline_mbps: 20,
+                    duration_checks: 1,
+                    cooldown_minutes: 10,
+                    ignore_cidrs: '',
+                    notify_enabled: true,
+                    description: ''
+                });
+                const notifySettings = ref({
+                    enabled: false,
+                    channel: 'wecom',
+                    webhook_url: '',
+                    webhook_secret: '',
+                    notify_on_resolve: true
+                });
+                const notifySaving = ref(false);
+                const notifyTesting = ref(false);
+                const notifyTestMsg = ref('');
+                const notifyTestSuccess = ref(false);
+
+                const quickHeaderIp = ref('');
+                const ipProfileTimePreset = ref('1h');
+                const ipProfileQuery = ref({
+                    ip: '',
+                    exporter_ip: '',
+                    start_time: '',
+                    end_time: ''
+                });
+                const ipProfileData = ref(null);
+                const ipProfileLoading = ref(false);
+                const ipProfileError = ref('');
+                const ipChartUnit = ref('bps');
+                const ipSuggestList = ref([]);
+                const ipSessionSortBy = ref('bytes');
+                const ipSessionSortOrder = ref('desc');
+                let ipProfileChartInst = null;
+                let cachedIpProfilePoints = [];
+                let alertBadgeTimer = null;
 
                 const totalSubnetActiveIPs = computed(() => {
                     return subnetsSummaryList.value.reduce((sum, item) => sum + (item.active_ip_count || 0), 0);
@@ -2871,6 +3632,7 @@
                         device_type: 'Switch',
                         location: '',
                         admin: '',
+                        sampling_rate: 0,
                         description: ''
                     };
                     if (!deviceEditModalInstance) {
@@ -2887,6 +3649,7 @@
                         device_type: dev.device_type || 'Switch',
                         location: dev.location || '',
                         admin: dev.admin || '',
+                        sampling_rate: dev.sampling_rate || 0,
                         description: dev.description || ''
                     };
                     if (!deviceEditModalInstance) {
@@ -2974,20 +3737,421 @@
                     }
                 }
 
-                function refreshCurrentNav() {
+                function refreshCurrentNav(isAutoTick = false) {
+                    if (isAutoTick && (loading.value || deviceOverviewLoading.value || ifaceSessionsLoading.value)) {
+                        return;
+                    }
                     if (activeNav.value === 'dashboard') {
                         fetchData();
                     } else if (activeNav.value === 'monitor') {
                         fetchDeviceOverview();
                     } else if (activeNav.value === 'traffic_analysis') {
-                        fetchInterfaceAnalytics();
+                        fetchInterfaceAnalytics(false);
                     } else if (activeNav.value === 'network') {
                         fetchConfigs();
                         fetchSubnetsSummary();
                         fetchIPHosts();
                         fetchNetboxSyncStatus();
+                    } else if (activeNav.value === 'alerts') {
+                        fetchAlertSummary();
+                        fetchAlertRules();
+                        if (alertSubTab.value === 'ip_inspector' && ipProfileQuery.value.ip) {
+                            queryIPProfile();
+                        }
                     } else if (activeNav.value === 'settings') {
                         fetchConfigs();
+                    }
+                }
+
+                function setAutoRefresh(sec) {
+                    autoRefreshSec.value = Number(sec) || 0;
+                    if (autoRefreshTimer) {
+                        clearInterval(autoRefreshTimer);
+                        autoRefreshTimer = null;
+                    }
+                    if (autoRefreshSec.value > 0) {
+                        autoRefreshTimer = setInterval(() => {
+                            if (isLoggedIn.value) {
+                                refreshCurrentNav(true);
+                            }
+                        }, autoRefreshSec.value * 1000);
+                    }
+                }
+
+                // ---------------------------------------------------------
+                // Practical Alerts Center & IP Traffic Profile Inspector Methods
+                // ---------------------------------------------------------
+                async function fetchAlertSummary() {
+                    alertsLoading.value = true;
+                    try {
+                        const res = await fetch(`${apiBase}/alerts/summary?status=${encodeURIComponent(alertStatusFilter.value)}`).then(r => r.json());
+                        if (res.code === 0 && res.data) {
+                            alertSummary.value = {
+                                total_active: res.data.total_active || 0,
+                                critical_count: res.data.critical_count || 0,
+                                high_count: res.data.high_count || 0,
+                                medium_count: res.data.medium_count || 0,
+                                acked_count: res.data.acked_count || 0,
+                                resolved_count: res.data.resolved_count || 0,
+                                events: res.data.events || []
+                            };
+                        }
+                    } catch (e) {
+                        console.warn('fetchAlertSummary error:', e);
+                    } finally {
+                        alertsLoading.value = false;
+                    }
+                }
+
+                async function triggerAlertEvaluation() {
+                    alertsLoading.value = true;
+                    try {
+                        const res = await fetch(`${apiBase}/alerts/evaluate`, { method: 'POST' }).then(r => r.json());
+                        if (res.code === 0 && res.data) {
+                            alertSummary.value = {
+                                total_active: res.data.total_active || 0,
+                                critical_count: res.data.critical_count || 0,
+                                high_count: res.data.high_count || 0,
+                                medium_count: res.data.medium_count || 0,
+                                acked_count: res.data.acked_count || 0,
+                                resolved_count: res.data.resolved_count || 0,
+                                events: res.data.events || []
+                            };
+                        } else {
+                            alert(res.message || '执行告警巡检失败');
+                        }
+                    } finally {
+                        alertsLoading.value = false;
+                    }
+                }
+
+                async function updateAlertStatus(alertId, status) {
+                    const note = status === 'ACKED' ? (prompt('可选：输入确认备注 (如 正在联系研发限流)', '已介入排查') ?? '') : '手动标记已恢复';
+                    try {
+                        const res = await fetch(`${apiBase}/alerts/${encodeURIComponent(alertId)}/status`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ status, note })
+                        }).then(r => r.json());
+                        if (res.code === 0) {
+                            await fetchAlertSummary();
+                        } else {
+                            alert(res.message || '更新状态失败');
+                        }
+                    } catch (e) {
+                        alert('更新告警状态异常: ' + e.message);
+                    }
+                }
+
+                async function fetchAlertRules() {
+                    try {
+                        const res = await fetch(`${apiBase}/alerts/rules`).then(r => r.json());
+                        if (res.code === 0 && Array.isArray(res.data)) {
+                            alertRules.value = res.data;
+                        }
+                    } catch (e) {
+                        console.warn('fetchAlertRules error:', e);
+                    }
+                }
+
+                function openNewAlertRuleForm() {
+                    editingAlertRule.value = {
+                        id: '',
+                        name: '',
+                        rule_type: 'BANDWIDTH_UTILIZATION',
+                        enabled: true,
+                        exporter_ip: '',
+                        if_index: 0,
+                        direction: 'max',
+                        metric_unit: 'percent',
+                        warning_threshold: 70,
+                        critical_threshold: 85,
+                        min_baseline_mbps: 20,
+                        duration_checks: 1,
+                        cooldown_minutes: 10,
+                        ignore_cidrs: '',
+                        notify_enabled: true,
+                        description: '自定义专线或设备告警策略'
+                    };
+                    showRuleEditor.value = true;
+                }
+
+                function editAlertRule(r) {
+                    editingAlertRule.value = { ...r };
+                    showRuleEditor.value = true;
+                }
+
+                async function toggleAlertRuleEnabled(r) {
+                    const updated = { ...r, enabled: !r.enabled };
+                    try {
+                        const res = await fetch(`${apiBase}/alerts/rules`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(updated)
+                        }).then(r => r.json());
+                        if (res.code === 0) {
+                            await fetchAlertRules();
+                        } else {
+                            alert(res.message || '切换规则状态失败');
+                        }
+                    } catch (e) {
+                        alert('请求失败: ' + e.message);
+                    }
+                }
+
+                async function saveAlertRule() {
+                    if (!editingAlertRule.value.name) {
+                        alert('请填写规则名称！');
+                        return;
+                    }
+                    configLoading.value = true;
+                    try {
+                        const res = await fetch(`${apiBase}/alerts/rules`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(editingAlertRule.value)
+                        }).then(r => r.json());
+                        if (res.code === 0) {
+                            showRuleEditor.value = false;
+                            await fetchAlertRules();
+                            await fetchConfigs();
+                        } else {
+                            alert('保存告警规则失败: ' + res.message);
+                        }
+                    } finally {
+                        configLoading.value = false;
+                    }
+                }
+
+                async function deleteAlertRule(ruleId) {
+                    if (!confirm('确定要删除该自定义告警规则吗？')) return;
+                    const res = await fetch(`${apiBase}/alerts/rules/${encodeURIComponent(ruleId)}`, { method: 'DELETE' }).then(r => r.json());
+                    if (res.code === 0) {
+                        await fetchAlertRules();
+                    } else {
+                        alert(res.message || '删除失败');
+                    }
+                }
+
+                async function fetchNotifySettings() {
+                    if (!currentUser.value || currentUser.value.role !== 'admin') return;
+                    try {
+                        const res = await fetch(`${apiBase}/config/notify-settings`).then(r => r.json());
+                        if (res.code === 0 && res.data) {
+                            notifySettings.value = res.data;
+                        }
+                    } catch (e) {}
+                }
+
+                async function saveNotifySettings() {
+                    notifySaving.value = true;
+                    notifyTestMsg.value = '';
+                    try {
+                        const res = await fetch(`${apiBase}/config/notify-settings`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(notifySettings.value)
+                        }).then(r => r.json());
+                        notifyTestSuccess.value = res.code === 0;
+                        notifyTestMsg.value = res.message || (res.code === 0 ? '推送配置已保存' : '保存失败');
+                        if (res.code === 0 && res.data) notifySettings.value = res.data;
+                    } finally {
+                        notifySaving.value = false;
+                    }
+                }
+
+                async function testNotifySettings() {
+                    notifyTesting.value = true;
+                    notifyTestMsg.value = '';
+                    try {
+                        const res = await fetch(`${apiBase}/config/notify-settings/test`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(notifySettings.value)
+                        }).then(r => r.json());
+                        notifyTestSuccess.value = res.code === 0;
+                        notifyTestMsg.value = res.message || (res.code === 0 ? '测试发送成功' : '测试失败');
+                    } catch (e) {
+                        notifyTestSuccess.value = false;
+                        notifyTestMsg.value = '测试推送异常: ' + e.message;
+                    } finally {
+                        notifyTesting.value = false;
+                    }
+                }
+
+                function computeWindowStrings(preset) {
+                    const now = new Date();
+                    let deltaMs = 3600 * 1000;
+                    if (preset === '15m') deltaMs = 15 * 60 * 1000;
+                    else if (preset === '1h') deltaMs = 3600 * 1000;
+                    else if (preset === '6h') deltaMs = 6 * 3600 * 1000;
+                    else if (preset === '24h') deltaMs = 24 * 3600 * 1000;
+                    else if (preset === '7d') deltaMs = 7 * 24 * 3600 * 1000;
+                    else if (preset === '30d') deltaMs = 30 * 24 * 3600 * 1000;
+                    const start = new Date(now.getTime() - deltaMs);
+                    const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+                    return { start: fmt(start), end: fmt(now) };
+                }
+
+                function setIpProfilePreset(preset) {
+                    ipProfileTimePreset.value = preset;
+                    if (ipProfileQuery.value.ip && ipProfileQuery.value.ip.trim()) {
+                        queryIPProfile();
+                    }
+                }
+
+                function jumpToIpInspector(rawIp, exporterIp) {
+                    const targetIp = (rawIp || '').trim();
+                    if (!targetIp) return;
+                    ipProfileQuery.value.ip = targetIp;
+                    if (exporterIp !== undefined) {
+                        ipProfileQuery.value.exporter_ip = exporterIp || '';
+                    }
+                    quickHeaderIp.value = targetIp;
+                    alertSubTab.value = 'ip_inspector';
+                    if (activeNav.value !== 'alerts') {
+                        window.location.hash = `#/alerts?ip=${encodeURIComponent(targetIp)}`;
+                    } else {
+                        queryIPProfile();
+                    }
+                }
+
+                let ipSuggestTimer = null;
+                function fetchIPSuggestions(q) {
+                    clearTimeout(ipSuggestTimer);
+                    ipSuggestTimer = setTimeout(async () => {
+                        try {
+                            const res = await fetch(`${apiBase}/traffic/ip-suggest?q=${encodeURIComponent((q || '').trim())}`).then(r => r.json());
+                            if (res.code === 0 && Array.isArray(res.data)) {
+                                ipSuggestList.value = res.data;
+                            }
+                        } catch (e) {}
+                    }, 180);
+                }
+
+                function renderIpProfileTrendChart(points) {
+                    cachedIpProfilePoints = points || [];
+                    const el = document.getElementById('ipProfileTrendChart');
+                    if (!el) return;
+                    if (!ipProfileChartInst) {
+                        ipProfileChartInst = echarts.init(el);
+                    }
+                    if (!points || points.length === 0) {
+                        ipProfileChartInst.clear();
+                        return;
+                    }
+                    const unit = ipChartUnit.value;
+                    const isByteUnit = unit === 'Bps';
+                    const scale = isByteUnit ? (1 / 8) : 1;
+                    const fmtChartVal = v => isByteUnit ? formatBytesPerSec(v) : formatBits(v);
+                    const times = points.map(p => p.timestamp.substring(5, 16));
+                    const tx = points.map(p => (p.tx_bps || 0) * scale);
+                    const rx = points.map(p => (p.rx_bps || 0) * scale);
+                    const dark = isDark.value;
+
+                    ipProfileChartInst.setOption({
+                        backgroundColor: 'transparent',
+                        tooltip: {
+                            trigger: 'axis',
+                            backgroundColor: dark ? 'rgba(15, 23, 42, 0.95)' : 'rgba(255, 255, 255, 0.95)',
+                            borderColor: dark ? '#334155' : '#cbd5e1',
+                            textStyle: { color: dark ? '#f8fafc' : '#0f172a' },
+                            formatter: (params) => {
+                                let html = `<div style="font-weight:bold;margin-bottom:4px;">${escapeHtml(params[0].axisValue)}</div>`;
+                                params.forEach(p => {
+                                    html += `<div>${p.marker} ${escapeHtml(p.seriesName)}: <b>${escapeHtml(fmtChartVal(p.value))}</b></div>`;
+                                });
+                                return html;
+                            }
+                        },
+                        legend: { top: 0, right: 10, textStyle: { color: dark ? '#cbd5e1' : '#334155' } },
+                        grid: { left: 68, right: 20, top: 36, bottom: 26 },
+                        xAxis: { type: 'category', data: times, axisLabel: { color: dark ? '#94a3b8' : '#475569', fontSize: 11 } },
+                        yAxis: {
+                            type: 'value',
+                            axisLabel: { color: dark ? '#94a3b8' : '#475569', formatter: v => fmtChartVal(v) },
+                            splitLine: { lineStyle: { color: dark ? 'rgba(148,163,184,0.12)' : 'rgba(100,116,139,0.15)' } }
+                        },
+                        series: [
+                            {
+                                name: '主动发出 Tx (作为源 IP)',
+                                type: 'line',
+                                smooth: true,
+                                showSymbol: false,
+                                data: tx,
+                                itemStyle: { color: '#0ea5e9' },
+                                lineStyle: { width: 2.2, color: '#0ea5e9' },
+                                areaStyle: { color: 'rgba(14,165,233,0.18)' }
+                            },
+                            {
+                                name: '下行接收 Rx (作为目的 IP)',
+                                type: 'line',
+                                smooth: true,
+                                showSymbol: false,
+                                data: rx,
+                                itemStyle: { color: '#10b981' },
+                                lineStyle: { width: 2.2, color: '#10b981' },
+                                areaStyle: { color: 'rgba(16,185,129,0.16)' }
+                            }
+                        ]
+                    }, true);
+                    ipProfileChartInst.resize();
+                }
+
+                function setIpChartUnit(unit) {
+                    ipChartUnit.value = unit === 'Bps' ? 'Bps' : 'bps';
+                    if (cachedIpProfilePoints && cachedIpProfilePoints.length > 0) {
+                        nextTick(() => renderIpProfileTrendChart(cachedIpProfilePoints));
+                    }
+                }
+
+                function selectIpProfileExporter(exporterIp) {
+                    const nextExp = exporterIp || '';
+                    ipProfileQuery.value.exporter_ip = (nextExp && ipProfileQuery.value.exporter_ip === nextExp) ? '' : nextExp;
+                    if (ipProfileQuery.value.ip && ipProfileQuery.value.ip.trim()) {
+                        queryIPProfile();
+                    }
+                }
+
+                function resizeIpProfileChart() {
+                    nextTick(() => {
+                        const el = document.getElementById('ipProfileTrendChart');
+                        if (el && el.clientWidth > 50 && ipProfileChartInst) {
+                            ipProfileChartInst.resize();
+                        }
+                    });
+                }
+
+                async function queryIPProfile() {
+                    const targetIp = (ipProfileQuery.value.ip || '').trim();
+                    if (!targetIp) {
+                        ipProfileError.value = '请先输入要排查的具体 IP 地址（例如 10.40.6.86）';
+                        return;
+                    }
+                    ipProfileError.value = '';
+                    ipProfileLoading.value = true;
+                    const win = computeWindowStrings(ipProfileTimePreset.value);
+                    try {
+                        const res = await fetch(`${apiBase}/traffic/ip-profile`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                ip: targetIp,
+                                exporter_ip: ipProfileQuery.value.exporter_ip || '',
+                                start_time: win.start,
+                                end_time: win.end
+                            })
+                        }).then(r => r.json());
+                        if (res.code === 0 && res.data) {
+                            ipProfileData.value = res.data;
+                            nextTick(() => renderIpProfileTrendChart(res.data.trend_points || []));
+                        } else {
+                            ipProfileError.value = res.message || '查询 IP 流量画像失败';
+                        }
+                    } catch (e) {
+                        ipProfileError.value = '查询请求异常: ' + e.message;
+                    } finally {
+                        ipProfileLoading.value = false;
                     }
                 }
 
@@ -3069,6 +4233,15 @@
                 const ifaceSessionNotice = ref('');
                 const ifaceSessionsLoading = ref(false);
                 const ifaceTrendLoading = ref(false);
+                const ifaceSessionPage = ref(1);
+                const ifaceSessionPageSize = ref(50);
+                const ifaceSessionTotal = ref(0);
+                const ifaceSessionSortBy = ref('bytes');
+                const ifaceSessionSortOrder = ref('desc');
+                const ifaceExporting = ref(false);
+                const ifaceSessionTotalPages = computed(() => {
+                    return Math.max(1, Math.ceil((ifaceSessionTotal.value || 0) / (ifaceSessionPageSize.value || 50)));
+                });
                 let ifaceTrendChartInst = null;
                 let cachedIfacePoints = [];
                 let cachedIfaceP95 = 0;
@@ -3236,6 +4409,9 @@
                         if (cachedIfacePoints.length > 0) {
                             renderInterfaceTrendChart(cachedIfacePoints, cachedIfaceP95);
                         }
+                        if (cachedIpProfilePoints.length > 0) {
+                            renderIpProfileTrendChart(cachedIpProfilePoints);
+                        }
                     });
                 }
 
@@ -3255,6 +4431,20 @@
                     const i = Math.floor(Math.log(bytes) / Math.log(k));
                     if (i < 0) return bytes + " B";
                     return (bytes / Math.pow(k, i)).toFixed(2) + " " + sizes[i];
+                }
+
+                function formatBytesPerSec(bytesPerSec) {
+                    const val = Number(bytesPerSec) || 0;
+                    if (val <= 0) return "0 B/s";
+                    const k = 1024;
+                    const sizes = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+                    const i = Math.floor(Math.log(val) / Math.log(k));
+                    if (i < 0) return val.toFixed(2) + " B/s";
+                    return (val / Math.pow(k, i)).toFixed(2) + " " + sizes[i];
+                }
+
+                function formatRateValue(bps, unit) {
+                    return unit === 'Bps' ? formatBytesPerSec((Number(bps) || 0) / 8) : formatBits(bps);
                 }
 
                 function switchMainView(view) {
@@ -3333,10 +4523,16 @@
                         } else {
                             window.location.hash = '#/monitor';
                         }
-                    } else if (['dashboard', 'monitor', 'traffic_analysis', 'network', 'settings'].includes(routePath)) {
+                    } else if (['dashboard', 'monitor', 'traffic_analysis', 'network', 'alerts', 'settings'].includes(routePath)) {
                         activeNav.value = routePath;
                         if (routePath === 'monitor') {
                             monitorViewMode.value = 'list';
+                        } else if (routePath === 'alerts') {
+                            const ipParam = params.get('ip');
+                            if (ipParam) {
+                                ipProfileQuery.value.ip = ipParam;
+                                alertSubTab.value = 'ip_inspector';
+                            }
                         }
                     } else {
                         activeNav.value = 'dashboard';
@@ -3370,6 +4566,15 @@
                             fetchSubnetsSummary();
                             fetchIPHosts();
                             fetchNetboxSyncStatus();
+                        } else if (activeNav.value === 'alerts') {
+                            fetchAlertSummary();
+                            fetchAlertRules();
+                            fetchNotifySettings();
+                            if (alertSubTab.value === 'ip_inspector' && ipProfileQuery.value.ip) {
+                                queryIPProfile();
+                            } else {
+                                fetchIPSuggestions('');
+                            }
                         } else if (activeNav.value === 'settings') {
                             fetchConfigs();
                         }
@@ -3460,6 +4665,78 @@
                     }
                 }
 
+                const dynamicAppOptions = computed(() => {
+                    const opts = [
+                        { value: 'web', label: 'Web 综合 (HTTP/HTTPS)' },
+                        { value: 'mysql', label: '数据库 (MySQL/PG/Oracle/Redis)' }
+                    ];
+                    const seen = new Set(['web', 'mysql']);
+                    for (const m of (appMappings.value || [])) {
+                        const nm = (m.app_name || '').trim();
+                        if (!nm) continue;
+                        const k = nm.toLowerCase();
+                        if (!seen.has(k)) {
+                            seen.add(k);
+                            opts.push({ value: nm, label: `${nm} (${getProtoName(m.proto)}/${m.port})` });
+                        }
+                    }
+                    return opts;
+                });
+
+                const sortedIpRecentSessions = computed(() => {
+                    const list = [...((ipProfileData.value && ipProfileData.value.recent_sessions) || [])];
+                    const field = ipSessionSortBy.value;
+                    const mult = ipSessionSortOrder.value === 'asc' ? 1 : -1;
+                    list.sort((a, b) => {
+                        const va = a[field];
+                        const vb = b[field];
+                        if (typeof va === 'number' && typeof vb === 'number') {
+                            return (va - vb) * mult;
+                        }
+                        return String(va || '').localeCompare(String(vb || '')) * mult;
+                    });
+                    return list;
+                });
+
+                function toggleIpSessionSort(col) {
+                    if (ipSessionSortBy.value === col) {
+                        ipSessionSortOrder.value = ipSessionSortOrder.value === 'desc' ? 'asc' : 'desc';
+                    } else {
+                        ipSessionSortBy.value = col;
+                        ipSessionSortOrder.value = 'desc';
+                    }
+                }
+
+                function exportIpProfileSessionsCSV() {
+                    const rows = sortedIpRecentSessions.value;
+                    if (!rows || rows.length === 0) return;
+                    const esc = (v) => {
+                        let s = String(v == null ? '' : v);
+                        if (/^[=+\-@]/.test(s)) s = "'" + s;
+                        return '"' + s.replace(/"/g, '""') + '"';
+                    };
+                    const lines = [
+                        ['方向', '源IP', '源主机名', '源端口', '目的IP', '目的主机名', '目的端口', '协议', '应用', '速率', '流量', '字节数', '时间'].map(esc).join(',')
+                    ];
+                    rows.forEach(s => {
+                        lines.push([
+                            s.direction === 'outbound' ? '主动发出 Tx' : '被动接收 Rx',
+                            s.src_ip, s.src_hostname || '', s.src_port,
+                            s.dst_ip, s.dst_hostname || '', s.dst_port,
+                            s.proto, s.app_name, s.formatted_rate, s.formatted_bytes, s.bytes, s.last_switched
+                        ].map(esc).join(','));
+                    });
+                    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `ip_${(ipProfileData.value.ip || 'sessions')}_sessions.csv`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                }
+
                 function openInterfaceDetail(dev, ifc) {
                     selectedAnalysisDeviceIp.value = dev.exporter_ip;
                     selectedAnalysisIfIndex.value = ifc.if_index;
@@ -3521,14 +4798,14 @@
                         proto: ''
                     };
                     ifaceTimePreset.value = '1h';
-                    fetchInterfaceAnalytics();
+                    fetchInterfaceAnalytics(true);
                 }
 
                 function swapAandB() {
                     const tmp = ifaceFilters.value.srcIp;
                     ifaceFilters.value.srcIp = ifaceFilters.value.dstIp;
                     ifaceFilters.value.dstIp = tmp;
-                    fetchInterfaceAnalytics();
+                    fetchInterfaceAnalytics(true);
                 }
 
                 function setHostFilter(ip, target) {
@@ -3537,14 +4814,10 @@
                     } else {
                         ifaceFilters.value.dstIp = ip;
                     }
-                    fetchInterfaceAnalytics();
+                    fetchInterfaceAnalytics(true);
                 }
 
-                async function fetchInterfaceAnalytics() {
-                    if (!currentSelectedDevice.value || !currentSelectedInterface.value) return;
-                    ifaceSessionsLoading.value = true;
-                    ifaceTrendLoading.value = true;
-
+                function buildIfaceSessionPayload() {
                     const expIp = currentSelectedDevice.value.exporter_ip;
                     const ifIdx = currentSelectedInterface.value.if_index;
 
@@ -3577,7 +4850,9 @@
                         endTimeStr = fmt(now);
                     }
 
-                    const payload = {
+                    const pageSize = ifaceSessionPageSize.value || 50;
+                    const page = ifaceSessionPage.value || 1;
+                    return {
                         exporter_ip: expIp,
                         if_index: ifIdx,
                         start_time: startTimeStr,
@@ -3588,8 +4863,76 @@
                         app: ifaceFilters.value.app,
                         port: ifaceFilters.value.port ? Number(ifaceFilters.value.port) : 0,
                         proto: ifaceFilters.value.proto,
-                        limit: 50
+                        limit: pageSize,
+                        offset: (page - 1) * pageSize,
+                        sort_by: ifaceSessionSortBy.value,
+                        sort_order: ifaceSessionSortOrder.value
                     };
+                }
+
+                function setIfaceSessionPage(p) {
+                    const maxP = ifaceSessionTotalPages.value;
+                    ifaceSessionPage.value = Math.min(Math.max(1, p), maxP);
+                    fetchInterfaceAnalytics(false);
+                }
+
+                function changeIfaceSessionPageSize(sz) {
+                    ifaceSessionPageSize.value = sz || 50;
+                    ifaceSessionPage.value = 1;
+                    fetchInterfaceAnalytics(false);
+                }
+
+                function toggleIfaceSessionSort(col) {
+                    if (ifaceSessionSortBy.value === col) {
+                        ifaceSessionSortOrder.value = ifaceSessionSortOrder.value === 'desc' ? 'asc' : 'desc';
+                    } else {
+                        ifaceSessionSortBy.value = col;
+                        ifaceSessionSortOrder.value = 'desc';
+                    }
+                    ifaceSessionPage.value = 1;
+                    fetchInterfaceAnalytics(false);
+                }
+
+                async function exportInterfaceSessionsCSV() {
+                    if (!currentSelectedDevice.value || !currentSelectedInterface.value) return;
+                    ifaceExporting.value = true;
+                    try {
+                        const payload = buildIfaceSessionPayload();
+                        payload.limit = 20000;
+                        payload.offset = 0;
+                        const resp = await fetch(`${apiBase}/traffic/sessions/export`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+                        if (!resp.ok) {
+                            alert('导出失败: HTTP ' + resp.status);
+                            return;
+                        }
+                        const blob = await resp.blob();
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `iface_${currentSelectedDevice.value.exporter_ip}_port${currentSelectedInterface.value.if_index}_sessions.csv`;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        URL.revokeObjectURL(url);
+                    } catch (e) {
+                        alert('导出异常: ' + e.message);
+                    } finally {
+                        ifaceExporting.value = false;
+                    }
+                }
+
+                async function fetchInterfaceAnalytics(resetPage = true) {
+                    if (!currentSelectedDevice.value || !currentSelectedInterface.value) return;
+                    if (resetPage === true) {
+                        ifaceSessionPage.value = 1;
+                    }
+                    ifaceSessionsLoading.value = true;
+                    ifaceTrendLoading.value = true;
+                    const payload = buildIfaceSessionPayload();
 
                     try {
                         const [sRes, tRes] = await Promise.all([
@@ -3607,7 +4950,8 @@
 
                         if (sRes.code === 0 && sRes.data) {
                             ifaceSessions.value = sRes.data.items || [];
-                            ifaceStats.value.totalSessionsFormatted = (sRes.data.total_count || 0).toLocaleString();
+                            ifaceSessionTotal.value = Number(sRes.data.total_count || 0);
+                            ifaceStats.value.totalSessionsFormatted = ifaceSessionTotal.value.toLocaleString();
                             ifaceStats.value.queryTimeMs = (sRes.data.query_time_ms || 0).toFixed(1);
                             ifaceSessionNotice.value = sRes.data.notice || '';
                         } else {
@@ -3782,6 +5126,11 @@
                     setTimePreset("24h");
                 }
 
+                function setTrendCompare(mode) {
+                    trendCompare.value = mode || '';
+                    fetchData();
+                }
+
                 async function fetchData() {
                     loading.value = true;
                     lastRefreshTime.value = new Date().toLocaleTimeString();
@@ -3793,7 +5142,8 @@
                         src_ip: filters.value.srcIp,
                         dst_ip: filters.value.dstIp,
                         port: filters.value.port ? Number(filters.value.port) : 0,
-                        exporter_ip: filters.value.exporterIp
+                        exporter_ip: filters.value.exporterIp,
+                        compare: trendCompare.value || ''
                     };
 
                     try {
@@ -3811,10 +5161,12 @@
                                 stats.value.maxBandwidthFormatted = formatBits(d.max_bps);
                                 stats.value.avgBandwidthFormatted = formatBits(d.avg_bps);
                                 stats.value.queryTimeMs = d.query_time_ms.toFixed(1);
+                                trendCompareLabel.value = d.compare_label || '';
+                                trendCompareVolumeFormatted.value = d.compare_total_bytes ? formatBytes(d.compare_total_bytes) : '0 B';
 
                                 cachedPoints = d.points || [];
                                 cachedP95 = d.p95_bps || 0;
-                                renderTrendChart(cachedPoints, cachedP95);
+                                renderTrendChart(cachedPoints, cachedP95, trendCompareLabel.value);
                             }
                         });
 
@@ -3838,6 +5190,7 @@
                         start_time: filters.value.startTime,
                         end_time: filters.value.endTime,
                         dimension: topDim.value,
+                        ip_mode: topIpMode.value,
                         exporter_ip: filters.value.exporterIp,
                         direction: filters.value.direction,
                         src_ip: filters.value.srcIp,
@@ -3890,12 +5243,28 @@
                     fetchTopN();
                 }
 
+                function setTopIpMode(mode) {
+                    topIpMode.value = mode || 'src';
+                    topDim.value = 'ip';
+                    fetchTopN();
+                }
+
                 // Global Drill-Down Trigger
                 function drillDown(item) {
                     console.log("[Drill-Down] Selected item:", item);
                     if (topDim.value === "ip") {
-                        filters.value.srcIp = item.key;
-                        filters.value.direction = "outbound";
+                        if (topIpMode.value === "pair" && item.key && item.key.includes("|")) {
+                            const parts = item.key.split("|");
+                            filters.value.srcIp = parts[0] || "";
+                            filters.value.dstIp = parts[1] || "";
+                            filters.value.direction = "all";
+                        } else if (topIpMode.value === "dst") {
+                            filters.value.dstIp = item.key;
+                            filters.value.direction = "all";
+                        } else {
+                            filters.value.srcIp = item.key;
+                            filters.value.direction = "outbound";
+                        }
                     } else if (topDim.value === "app" || topDim.value === "port") {
                         filters.value.port = Number(item.key);
                     } else if (topDim.value === "interface") {
@@ -3906,7 +5275,7 @@
                     fetchData();
                 }
 
-                function renderTrendChart(points, p95) {
+                function renderTrendChart(points, p95, cmpLabel) {
                     if (!trendChartInst) {
                         const el = document.getElementById("trendChart");
                         if (!el) return;
@@ -3931,9 +5300,68 @@
                     const times = points.map(p => formatTimeLabel(p.timestamp, spanSec));
                     const tx = points.map(p => p.tx_bps || 0);
                     const rx = points.map(p => p.rx_bps || 0);
+                    const hasCompare = !!(trendCompare.value && points.some(p => (p.compare_total_bps || 0) > 0 || (p.compare_tx_bps || 0) > 0 || (p.compare_rx_bps || 0) > 0));
+                    const cmpSeriesName = cmpLabel || trendCompareLabel.value || '同期基线总速率';
+                    const legendData = ['出向 (Tx / Outbound)', '入向 (Rx / Inbound)'];
+                    const series = [
+                        {
+                            name: '出向 (Tx / Outbound)',
+                            type: 'line',
+                            smooth: true,
+                            showSymbol: false,
+                            data: tx,
+                            itemStyle: { color: '#0ea5e9' },
+                            lineStyle: { width: 2.5, color: '#0ea5e9' },
+                            areaStyle: {
+                                color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                                    { offset: 0, color: 'rgba(14, 165, 233, 0.35)' },
+                                    { offset: 1, color: 'rgba(14, 165, 233, 0.02)' }
+                                ])
+                            },
+                            markLine: {
+                                symbol: 'none',
+                                data: [
+                                    {
+                                        yAxis: p95,
+                                        name: 'P95 计费线',
+                                        lineStyle: { color: '#ef4444', type: 'dashed', width: 2 },
+                                        label: { formatter: 'P95: ' + formatBits(p95), color: '#ef4444', position: 'insideEndTop' }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            name: '入向 (Rx / Inbound)',
+                            type: 'line',
+                            smooth: true,
+                            showSymbol: false,
+                            data: rx,
+                            itemStyle: { color: '#10b981' },
+                            lineStyle: { width: 2.5, color: '#10b981' },
+                            areaStyle: {
+                                color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                                    { offset: 0, color: 'rgba(16, 185, 129, 0.28)' },
+                                    { offset: 1, color: 'rgba(16, 185, 129, 0.02)' }
+                                ])
+                            }
+                        }
+                    ];
+                    if (hasCompare) {
+                        legendData.push(cmpSeriesName);
+                        series.push({
+                            name: cmpSeriesName,
+                            type: 'line',
+                            smooth: true,
+                            showSymbol: false,
+                            data: points.map(p => p.compare_total_bps || 0),
+                            itemStyle: { color: '#f59e0b' },
+                            lineStyle: { width: 1.8, type: 'dashed', color: '#f59e0b' }
+                        });
+                    }
 
                     const option = {
                         backgroundColor: 'transparent',
+                        animation: false,
                         tooltip: {
                             trigger: 'axis',
                             backgroundColor: dark ? 'rgba(15, 23, 42, 0.95)' : 'rgba(255, 255, 255, 0.95)',
@@ -3942,7 +5370,7 @@
                             valueFormatter: (val) => formatBits(val)
                         },
                         legend: {
-                            data: ['出向 (Tx / Outbound)', '入向 (Rx / Inbound)'],
+                            data: legendData,
                             textStyle: { color: axisColor },
                             top: 0
                         },
@@ -3959,49 +5387,7 @@
                             axisLabel: { color: axisColor, fontSize: 11, formatter: (v) => formatBits(v) },
                             splitLine: { lineStyle: { color: splitColor, type: 'dashed' } }
                         },
-                        series: [
-                            {
-                                name: '出向 (Tx / Outbound)',
-                                type: 'line',
-                                smooth: true,
-                                showSymbol: false,
-                                data: tx,
-                                itemStyle: { color: '#0ea5e9' },
-                                lineStyle: { width: 2.5, color: '#0ea5e9' },
-                                areaStyle: {
-                                    color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-                                        { offset: 0, color: 'rgba(14, 165, 233, 0.35)' },
-                                        { offset: 1, color: 'rgba(14, 165, 233, 0.02)' }
-                                    ])
-                                },
-                                markLine: {
-                                    symbol: 'none',
-                                    data: [
-                                        {
-                                            yAxis: p95,
-                                            name: 'P95 计费线',
-                                            lineStyle: { color: '#ef4444', type: 'dashed', width: 2 },
-                                            label: { formatter: 'P95: ' + formatBits(p95), color: '#ef4444', position: 'insideEndTop' }
-                                        }
-                                    ]
-                                }
-                            },
-                            {
-                                name: '入向 (Rx / Inbound)',
-                                type: 'line',
-                                smooth: true,
-                                showSymbol: false,
-                                data: rx,
-                                itemStyle: { color: '#10b981' },
-                                lineStyle: { width: 2.5, color: '#10b981' },
-                                areaStyle: {
-                                    color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-                                        { offset: 0, color: 'rgba(16, 185, 129, 0.28)' },
-                                        { offset: 1, color: 'rgba(16, 185, 129, 0.02)' }
-                                    ])
-                                }
-                            }
-                        ]
+                        series
                     };
                     trendChartInst.setOption(option, true);
                     trendChartInst.resize();
@@ -4529,6 +5915,9 @@
                             fetchConfigs();
                             fetchSubnetsSummary();
                             fetchApiSettings();
+                            fetchAlertSummary();
+                            fetchAlertRules();
+                            fetchNotifySettings();
                         } else {
                             loginError.value = res.message || '登录失败，请检查账号密码';
                         }
@@ -5200,6 +6589,13 @@
                         fetchApiSettings();
                         fetchManagedServices();
                         fetchUserAccounts();
+                        fetchAlertSummary();
+                        fetchAlertRules();
+                        fetchNotifySettings();
+
+                        if (!alertBadgeTimer) {
+                            alertBadgeTimer = setInterval(fetchAlertSummary, 60000);
+                        }
 
                         // Preload exporter list for dropdown
                         fetch(`${apiBase}/config/exporters`).then(r => r.json()).then(res => {
@@ -5221,6 +6617,8 @@
                             if (ifaceEl && ifaceEl.clientWidth > 50 && ifaceTrendChartInst) {
                                 ifaceTrendChartInst.resize();
                             }
+                        } else if (activeNav.value === 'alerts' && alertSubTab.value === 'ip_inspector') {
+                            resizeIpProfileChart();
                         }
                     });
 
@@ -5237,6 +6635,8 @@
                                         sankeyChartInst.resize();
                                     } else if (targetId === 'ifaceTrendChart' && ifaceTrendChartInst) {
                                         ifaceTrendChartInst.resize();
+                                    } else if (targetId === 'ipProfileTrendChart' && ipProfileChartInst) {
+                                        ipProfileChartInst.resize();
                                     }
                                 }
                             }
@@ -5247,6 +6647,8 @@
                         if (sEl) chartObserver.observe(sEl);
                         const iEl = document.getElementById('ifaceTrendChart');
                         if (iEl) chartObserver.observe(iEl);
+                        const pEl = document.getElementById('ipProfileTrendChart');
+                        if (pEl) chartObserver.observe(pEl);
                     }
 
                     // Register Hash-based URL Router listener
@@ -5255,6 +6657,17 @@
                         window.location.hash = '#/dashboard';
                     } else {
                         syncRouteFromHash();
+                    }
+                });
+
+                onUnmounted(() => {
+                    if (autoRefreshTimer) {
+                        clearInterval(autoRefreshTimer);
+                        autoRefreshTimer = null;
+                    }
+                    if (alertBadgeTimer) {
+                        clearInterval(alertBadgeTimer);
+                        alertBadgeTimer = null;
                     }
                 });
 
@@ -5473,7 +6886,72 @@
                     downloadDefaultTestConfig,
                     loadDefaultTestConfigToPreview,
                     onConfigFileChange,
-                    importConfigBundle
+                    importConfigBundle,
+                    // Practical Alerts Center & IP Traffic Inspector exports
+                    alertSubTab,
+                    alertStatusFilter,
+                    alertsLoading,
+                    alertSummary,
+                    alertRules,
+                    showRuleEditor,
+                    editingAlertRule,
+                    notifySettings,
+                    notifySaving,
+                    notifyTesting,
+                    notifyTestMsg,
+                    notifyTestSuccess,
+                    quickHeaderIp,
+                    ipProfileTimePreset,
+                    ipProfileQuery,
+                    ipProfileData,
+                    ipProfileLoading,
+                    ipProfileError,
+                    ipChartUnit,
+                    ipSuggestList,
+                    fetchAlertSummary,
+                    triggerAlertEvaluation,
+                    updateAlertStatus,
+                    fetchAlertRules,
+                    openNewAlertRuleForm,
+                    editAlertRule,
+                    toggleAlertRuleEnabled,
+                    saveAlertRule,
+                    deleteAlertRule,
+                    fetchNotifySettings,
+                    saveNotifySettings,
+                    testNotifySettings,
+                    setIpProfilePreset,
+                    jumpToIpInspector,
+                    fetchIPSuggestions,
+                    queryIPProfile,
+                    setIpChartUnit,
+                    selectIpProfileExporter,
+                    formatRateValue,
+                    resizeIpProfileChart,
+                    // Phase 2 exports: TopN IP Mode, Baseline Compare, Duty Auto-Refresh, Sessions Pagination & CSV
+                    topIpMode,
+                    setTopIpMode,
+                    trendCompare,
+                    trendCompareLabel,
+                    trendCompareVolumeFormatted,
+                    setTrendCompare,
+                    autoRefreshSec,
+                    setAutoRefresh,
+                    dynamicAppOptions,
+                    ifaceSessionPage,
+                    ifaceSessionPageSize,
+                    ifaceSessionTotal,
+                    ifaceSessionTotalPages,
+                    ifaceSessionSortBy,
+                    ifaceSessionSortOrder,
+                    ifaceExporting,
+                    setIfaceSessionPage,
+                    changeIfaceSessionPageSize,
+                    toggleIfaceSessionSort,
+                    exportInterfaceSessionsCSV,
+                    sortedIpRecentSessions,
+                    toggleIpSessionSort,
+                    exportIpProfileSessionsCSV
                 };
             }
         }).mount("#app");

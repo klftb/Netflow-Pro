@@ -17,6 +17,7 @@ import (
 type LibreDevice struct {
 	DeviceID   int    `json:"device_id"`
 	Hostname   string `json:"hostname"`
+	Display    string `json:"display"`
 	IP         string `json:"ip"`
 	SysName    string `json:"sysName"`
 	SysDescr   string `json:"sysDescr"`
@@ -49,6 +50,7 @@ type Client struct {
 	token      string
 	httpClient *http.Client
 	mu         sync.RWMutex
+	ipToID     map[string]int
 }
 
 func NewClient(rawURL, token string) *Client {
@@ -56,10 +58,11 @@ func NewClient(rawURL, token string) *Client {
 	trimmed := strings.TrimRight(rawURL, "/")
 	return &Client{
 		baseURL: trimmed,
-		token:   token,
+		token:   strings.TrimSpace(token),
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
+		ipToID: make(map[string]int),
 	}
 }
 
@@ -69,6 +72,7 @@ func (c *Client) UpdateConfig(rawURL, token string) {
 	defer c.mu.Unlock()
 	c.baseURL = strings.TrimRight(rawURL, "/")
 	c.token = strings.TrimSpace(token)
+	c.ipToID = make(map[string]int)
 	log.Printf("[*] LibreNMS Client configuration updated: %s", c.baseURL)
 }
 
@@ -85,6 +89,13 @@ func (c *Client) doRequest(ctx context.Context, endpoint string) ([]byte, error)
 	currentBase := c.baseURL
 	currentToken := c.token
 	c.mu.RUnlock()
+
+	if strings.TrimSpace(currentBase) == "" {
+		return nil, fmt.Errorf("LibreNMS API 地址未配置")
+	}
+	if strings.TrimSpace(currentToken) == "" {
+		return nil, fmt.Errorf("LibreNMS API Token 未配置（请在系统配置 -> 第三方 API 中填写 X-Auth-Token）")
+	}
 
 	makeReq := func(base string) ([]byte, int, error) {
 		reqURL := base + endpoint
@@ -172,69 +183,120 @@ func (c *Client) GetAllDevices(ctx context.Context) ([]LibreDevice, error) {
 	}
 
 	devices := make([]LibreDevice, 0, len(res.Devices))
+	c.mu.Lock()
+	if c.ipToID == nil {
+		c.ipToID = make(map[string]int)
+	}
 	for _, raw := range res.Devices {
 		dev, err := parseLibreDevice(raw)
 		if err == nil {
 			devices = append(devices, *dev)
+			if dev.DeviceID > 0 {
+				if dev.IP != "" {
+					c.ipToID[dev.IP] = dev.DeviceID
+				}
+				if dev.Hostname != "" {
+					c.ipToID[dev.Hostname] = dev.DeviceID
+				}
+			}
 		}
 	}
+	c.mu.Unlock()
 	return devices, nil
 }
 
 // GetDeviceByIP finds a device by IP or hostname
 func (c *Client) GetDeviceByIP(ctx context.Context, ip string) (*LibreDevice, error) {
-	// First try direct device query: /devices/{ip}
-	endpoint := fmt.Sprintf("/devices/%s", url.PathEscape(ip))
-	body, err := c.doRequest(ctx, endpoint)
-	if err == nil {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return nil, fmt.Errorf("empty device ip")
+	}
+	// First try cached device_id or direct device query: /devices/{ip}
+	targetKey := ip
+	c.mu.RLock()
+	if cachedID, ok := c.ipToID[ip]; ok && cachedID > 0 {
+		targetKey = fmt.Sprintf("%d", cachedID)
+	}
+	c.mu.RUnlock()
+
+	endpoint := fmt.Sprintf("/devices/%s", url.PathEscape(targetKey))
+	body, directErr := c.doRequest(ctx, endpoint)
+	if directErr == nil {
 		var res struct {
 			Status  string            `json:"status"`
 			Devices []json.RawMessage `json:"devices"`
 		}
 		if err := json.Unmarshal(body, &res); err == nil && len(res.Devices) > 0 {
-			return parseLibreDevice(res.Devices[0])
+			if dev, pErr := parseLibreDevice(res.Devices[0]); pErr == nil {
+				if dev.DeviceID > 0 {
+					c.mu.Lock()
+					c.ipToID[ip] = dev.DeviceID
+					c.mu.Unlock()
+				}
+				return dev, nil
+			}
 		}
+	} else if strings.Contains(directErr.Error(), "Token 未配置") || strings.Contains(directErr.Error(), "地址未配置") || strings.Contains(directErr.Error(), "HTTP error 401") || strings.Contains(directErr.Error(), "HTTP error 403") {
+		return nil, directErr
 	}
 
-	// Fallback: search in all devices
+	// Fallback: search in all devices (exact match first)
 	all, err := c.GetAllDevices(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	for _, d := range all {
-		if d.IP == ip || d.Hostname == ip {
+	for i := range all {
+		d := all[i]
+		if strings.EqualFold(strings.TrimSpace(d.IP), ip) || strings.EqualFold(strings.TrimSpace(d.Hostname), ip) || strings.EqualFold(strings.TrimSpace(d.SysName), ip) {
+			if d.DeviceID > 0 {
+				c.mu.Lock()
+				c.ipToID[ip] = d.DeviceID
+				c.mu.Unlock()
+			}
 			return &d, nil
 		}
 	}
 
-	// Check if IP is contained in hostname or vice versa
-	for _, d := range all {
-		if strings.Contains(d.Hostname, ip) || strings.Contains(d.IP, ip) {
-			return &d, nil
-		}
-	}
-
-	return nil, fmt.Errorf("device %s not found in LibreNMS", ip)
+	return nil, fmt.Errorf("device %s not found in LibreNMS (checked %d devices)", ip, len(all))
 }
 
 // GetDevicePorts queries ports for a device (by device_id or IP)
 func (c *Client) GetDevicePorts(ctx context.Context, deviceIdOrIP string) ([]LibrePort, error) {
-	endpoint := fmt.Sprintf("/devices/%s/ports?columns=port_id,ifIndex,ifName,ifDescr,ifAlias,ifSpeed,ifType,ifInOctets_rate,ifOutOctets_rate", url.PathEscape(deviceIdOrIP))
-	body, err := c.doRequest(ctx, endpoint)
-	if err != nil {
-		return nil, err
+	key := strings.TrimSpace(deviceIdOrIP)
+	c.mu.RLock()
+	if cachedID, ok := c.ipToID[key]; ok && cachedID > 0 {
+		key = fmt.Sprintf("%d", cachedID)
+	}
+	c.mu.RUnlock()
+
+	fetchPorts := func(target string) ([]LibrePort, error) {
+		endpoint := fmt.Sprintf("/devices/%s/ports?columns=port_id,ifIndex,ifName,ifDescr,ifAlias,ifSpeed,ifType,ifInOctets_rate,ifOutOctets_rate", url.PathEscape(target))
+		body, err := c.doRequest(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Status string      `json:"status"`
+			Ports  []LibrePort `json:"ports"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			return nil, err
+		}
+		return res.Ports, nil
 	}
 
-	var res struct {
-		Status string      `json:"status"`
-		Ports  []LibrePort `json:"ports"`
+	ports, err := fetchPorts(key)
+	if err == nil {
+		return ports, nil
 	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, err
+	if key == strings.TrimSpace(deviceIdOrIP) {
+		// Try resolving IP/Hostname to device_id once
+		if dev, devErr := c.GetDeviceByIP(ctx, key); devErr == nil && dev != nil && dev.DeviceID > 0 {
+			return fetchPorts(fmt.Sprintf("%d", dev.DeviceID))
+		}
 	}
-
-	return res.Ports, nil
+	return nil, err
 }
 
 // parseLibreDevice handles polymorphic location (string or object)
@@ -251,6 +313,9 @@ func parseLibreDevice(raw []byte) (*LibreDevice, error) {
 	}
 	if v, ok := m["hostname"].(string); ok {
 		dev.Hostname = v
+	}
+	if v, ok := m["display"].(string); ok {
+		dev.Display = v
 	}
 	if v, ok := m["ip"].(string); ok {
 		dev.IP = v

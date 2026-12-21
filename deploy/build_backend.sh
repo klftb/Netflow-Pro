@@ -43,7 +43,7 @@ export GOTOOLCHAIN="auto"
 
 echo "[*] 正在同步升级依赖清单并运行安全单元测试..."
 go mod tidy
-go test ./cmd/server ./internal/auth ./internal/controller ./internal/repository
+go test -count=1 ./cmd/server ./internal/auth ./internal/controller ./internal/repository ./internal/alert ./internal/system ./internal/ingest ./internal/syncer ./internal/billing ./internal/netbox
 
 echo "[*] 正在编译纯静态二进制 flow-server (CGO_ENABLED=0)..."
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "${SCRIPT_DIR}/bin/flow-server" ./cmd/server

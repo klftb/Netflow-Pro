@@ -261,6 +261,12 @@ func (c *Client) ResolveIPs(ctx context.Context, ips []string) map[string]string
 
 // FetchAllIPs retrieves all IP addresses and associated hostnames/DNS from NetBox using pagination
 func (c *Client) FetchAllIPs(ctx context.Context) ([]model.IPHost, error) {
+	return c.FetchIPsSince(ctx, time.Time{})
+}
+
+// FetchIPsSince retrieves IP addresses modified at or after since (or all when since is zero),
+// using field projection (?fields=) to minimize payload size and NetBox DB load.
+func (c *Client) FetchIPsSince(ctx context.Context, since time.Time) ([]model.IPHost, error) {
 	c.mu.RLock()
 	currentBase := c.baseURL
 	currentToken := c.token
@@ -279,6 +285,13 @@ func (c *Client) FetchAllIPs(ctx context.Context) ([]model.IPHost, error) {
 		Timeout: 30 * time.Second,
 	}
 
+	paramsBase := url.Values{}
+	paramsBase.Set("limit", fmt.Sprintf("%d", limit))
+	paramsBase.Set("fields", "id,address,dns_name,description,assigned_object,last_updated")
+	if !since.IsZero() {
+		paramsBase.Set("last_updated__gte", since.UTC().Format(time.RFC3339))
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -286,7 +299,8 @@ func (c *Client) FetchAllIPs(ctx context.Context) ([]model.IPHost, error) {
 		default:
 		}
 
-		apiURL := fmt.Sprintf("%s/ipam/ip-addresses/?limit=%d&offset=%d", currentBase, limit, offset)
+		paramsBase.Set("offset", fmt.Sprintf("%d", offset))
+		apiURL := fmt.Sprintf("%s/ipam/ip-addresses/?%s", currentBase, paramsBase.Encode())
 		req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 		if err != nil {
 			return nil, fmt.Errorf("创建请求失败: %w", err)
@@ -367,5 +381,209 @@ func (c *Client) FetchAllIPs(ctx context.Context) ([]model.IPHost, error) {
 	}
 
 	return allHosts, nil
+}
+
+// FetchPrefixes pulls IP prefixes along with Tenant, Site, and Role metadata from NetBox IPAM.
+func (c *Client) FetchPrefixes(ctx context.Context) ([]model.NetboxPrefixRecord, error) {
+	return c.FetchPrefixesSince(ctx, time.Time{})
+}
+
+// FetchPrefixesSince pulls prefixes updated at or after since (or all when since is zero),
+// using field projection (?fields=) to avoid transferring unneeded NetBox fields.
+func (c *Client) FetchPrefixesSince(ctx context.Context, since time.Time) ([]model.NetboxPrefixRecord, error) {
+	c.mu.RLock()
+	currentBase := c.baseURL
+	currentToken := c.token
+	c.mu.RUnlock()
+
+	if currentBase == "" || currentToken == "" {
+		return nil, fmt.Errorf("NetBox API 地址或 Token 未配置")
+	}
+
+	type netboxNamedObj struct {
+		Name string `json:"name"`
+	}
+	type netboxPrefixItem struct {
+		ID          int             `json:"id"`
+		Prefix      string          `json:"prefix"`
+		Description string          `json:"description"`
+		Tenant      *netboxNamedObj `json:"tenant"`
+		Site        *netboxNamedObj `json:"site"`
+		ScopeType   string          `json:"scope_type"`
+		Scope       *netboxNamedObj `json:"scope"`
+		Role        *netboxNamedObj `json:"role"`
+		VRF         *netboxNamedObj `json:"vrf"`
+	}
+
+	var out []model.NetboxPrefixRecord
+	limit := 500
+	offset := 0
+	client := &http.Client{Timeout: 20 * time.Second}
+
+	paramsBase := url.Values{}
+	paramsBase.Set("limit", fmt.Sprintf("%d", limit))
+	paramsBase.Set("fields", "id,prefix,description,tenant,site,scope_type,scope,role,vrf,last_updated")
+	if !since.IsZero() {
+		paramsBase.Set("last_updated__gte", since.UTC().Format(time.RFC3339))
+	}
+
+	for {
+		paramsBase.Set("offset", fmt.Sprintf("%d", offset))
+		apiURL := fmt.Sprintf("%s/ipam/prefixes/?%s", currentBase, paramsBase.Encode())
+		req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Token "+currentToken)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			return nil, fmt.Errorf("NetBox prefixes HTTP %d: %s", resp.StatusCode, string(b))
+		}
+
+		var apiResp struct {
+			Next    *string            `json:"next"`
+			Results []netboxPrefixItem `json:"results"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		resp.Body.Close()
+
+		for _, r := range apiResp.Results {
+			p := strings.TrimSpace(r.Prefix)
+			if p == "" {
+				continue
+			}
+			rec := model.NetboxPrefixRecord{
+				ID:          r.ID,
+				Prefix:      p,
+				Description: strings.TrimSpace(r.Description),
+			}
+			if r.Tenant != nil {
+				rec.Tenant = strings.TrimSpace(r.Tenant.Name)
+			}
+			if r.Site != nil && strings.TrimSpace(r.Site.Name) != "" {
+				rec.Site = strings.TrimSpace(r.Site.Name)
+			} else if r.Scope != nil && strings.TrimSpace(r.Scope.Name) != "" {
+				// NetBox 4.x replaced prefix.site with polymorphic scope (scope_type="dcim.site")
+				rec.Site = strings.TrimSpace(r.Scope.Name)
+			}
+			if r.Role != nil && strings.TrimSpace(r.Role.Name) != "" {
+				rec.Role = strings.TrimSpace(r.Role.Name)
+			} else if r.VRF != nil && strings.TrimSpace(r.VRF.Name) != "" {
+				// Preserve VRF routing/business domain when explicit prefix role is unset
+				rec.Role = strings.TrimSpace(r.VRF.Name)
+			}
+			out = append(out, rec)
+		}
+
+		if apiResp.Next == nil || len(apiResp.Results) == 0 {
+			break
+		}
+		offset += limit
+	}
+	return out, nil
+}
+
+// FetchDeletedObjectsSince queries NetBox 4.x /core/object-changes/ for deleted ipam.ipaddress or ipam.prefix records.
+// Returns nil, nil cleanly if the endpoint returns 404 (e.g. older NetBox 3.x instances).
+func (c *Client) FetchDeletedObjectsSince(ctx context.Context, objectType string, since time.Time) ([]string, error) {
+	if since.IsZero() {
+		return nil, nil
+	}
+	c.mu.RLock()
+	currentBase := c.baseURL
+	currentToken := c.token
+	c.mu.RUnlock()
+
+	if currentBase == "" || currentToken == "" {
+		return nil, fmt.Errorf("NetBox API 地址或 Token 未配置")
+	}
+
+	params := url.Values{}
+	params.Set("limit", "500")
+	params.Set("action", "delete")
+	params.Set("changed_object_type", objectType)
+	params.Set("time__gte", since.UTC().Format(time.RFC3339))
+	params.Set("fields", "id,object_repr,prechange_data")
+
+	var out []string
+	seen := make(map[string]bool)
+	offset := 0
+	client := &http.Client{Timeout: 15 * time.Second}
+
+	for {
+		params.Set("offset", fmt.Sprintf("%d", offset))
+		apiURL := fmt.Sprintf("%s/core/object-changes/?%s", currentBase, params.Encode())
+		req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Token "+currentToken)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			resp.Body.Close()
+			return nil, nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			return nil, fmt.Errorf("NetBox object-changes HTTP %d: %s", resp.StatusCode, string(b))
+		}
+
+		var apiResp struct {
+			Next    *string `json:"next"`
+			Results []struct {
+				ObjectRepr    string                 `json:"object_repr"`
+				PrechangeData map[string]interface{} `json:"prechange_data"`
+			} `json:"results"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		resp.Body.Close()
+
+		for _, r := range apiResp.Results {
+			val := ""
+			if objectType == "ipam.ipaddress" {
+				if v, ok := r.PrechangeData["address"].(string); ok && strings.TrimSpace(v) != "" {
+					val = strings.TrimSpace(v)
+				} else {
+					val = strings.TrimSpace(r.ObjectRepr)
+				}
+				val = strings.TrimSpace(strings.Split(val, "/")[0])
+			} else {
+				if v, ok := r.PrechangeData["prefix"].(string); ok && strings.TrimSpace(v) != "" {
+					val = strings.TrimSpace(v)
+				} else {
+					val = strings.TrimSpace(r.ObjectRepr)
+				}
+			}
+			if val != "" && !seen[val] {
+				seen[val] = true
+				out = append(out, val)
+			}
+		}
+
+		if apiResp.Next == nil || len(apiResp.Results) == 0 {
+			break
+		}
+		offset += 500
+	}
+	return out, nil
 }
 

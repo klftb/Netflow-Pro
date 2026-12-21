@@ -8,8 +8,10 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"flow-analytics-backend/internal/ingest"
 	"flow-analytics-backend/internal/model"
 
 	"golang.org/x/crypto/bcrypt"
@@ -20,6 +22,18 @@ import (
 
 type ClickHouseRepo struct {
 	conn driver.Conn
+
+	subnetCacheMu   sync.Mutex
+	subnetCacheData []model.SubnetSummaryItem
+	subnetCacheAt   time.Time
+}
+
+// InvalidateSubnetsSummaryCache clears cached subnet rollup so next page load reflects changes immediately.
+func (r *ClickHouseRepo) InvalidateSubnetsSummaryCache() {
+	r.subnetCacheMu.Lock()
+	r.subnetCacheData = nil
+	r.subnetCacheAt = time.Time{}
+	r.subnetCacheMu.Unlock()
 }
 
 func NewClickHouseRepo(addr, db, user, pass string) (*ClickHouseRepo, error) {
@@ -191,6 +205,112 @@ func formatBps(bps float64) string {
 	return fmt.Sprintf("%.2f Gbps", bps/(1000.0*1000.0*1000.0))
 }
 
+func (r *ClickHouseRepo) loadExtraInternalCIDRs(ctx context.Context) []string {
+	var cidrs []string
+	rows, err := r.conn.Query(ctx, "SELECT cidr FROM ntopng.business_groups FINAL WHERE cidr != ''")
+	if err != nil {
+		return cidrs
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c string
+		if rows.Scan(&c) == nil && strings.TrimSpace(c) != "" {
+			cidrs = append(cidrs, strings.TrimSpace(c))
+		}
+	}
+	return cidrs
+}
+
+func buildTrendQuerySQL(useRaw bool, startStr, endStr string, stepSec int, req model.TrendRequest, filterConds []string, extraCIDRs []string) string {
+	srcIntPred := buildInternalIPPredicate("src_ip", extraCIDRs)
+	dstIntPred := buildInternalIPPredicate("dst_ip", extraCIDRs)
+
+	if useRaw {
+		var rawConds []string
+		rawConds = append(rawConds, fmt.Sprintf("first_switched >= toDateTime('%s') - INTERVAL 24 HOUR AND first_switched <= '%s' AND last_switched >= '%s'", startStr, endStr, startStr))
+		rawConds = append(rawConds, filterConds...)
+		whereRaw := strings.Join(rawConds, " AND ")
+
+		rxCol := "toFloat64(0) AS rx_rate"
+		txCol := "toFloat64(0) AS tx_rate"
+		if req.IfIndex > 0 {
+			rxCol = fmt.Sprintf("toFloat64(round(sumIf(slot_bytes, in_snmp = %d) * 8 / %d, 2)) AS rx_rate", req.IfIndex, stepSec)
+			txCol = fmt.Sprintf("toFloat64(round(sumIf(slot_bytes, out_snmp = %d) * 8 / %d, 2)) AS tx_rate", req.IfIndex, stepSec)
+		} else {
+			rxCol = fmt.Sprintf("toFloat64(round(sumIf(slot_bytes, %s) * 8 / %d, 2)) AS rx_rate", dstIntPred, stepSec)
+			txCol = fmt.Sprintf("toFloat64(round(sumIf(slot_bytes, %s) * 8 / %d, 2)) AS tx_rate", srcIntPred, stepSec)
+		}
+		bpsCol := fmt.Sprintf("toFloat64(round(sum(slot_bytes) * 8 / %d, 2)) AS bps_rate", stepSec)
+
+		return fmt.Sprintf(`
+			SELECT
+				bucket,
+				toUInt64(sum(slot_bytes)) AS total_bytes,
+				toUInt64(sum(slot_pkts)) AS total_pkts,
+				toUInt64(count()) AS flow_cnt,
+				%s, %s, %s
+			FROM (
+				SELECT
+					arrayJoin(ts) AS bucket,
+					toUInt64(bytes / greatest(length(ts), 1)) AS slot_bytes,
+					toUInt64(pkts / greatest(length(ts), 1)) AS slot_pkts,
+					in_snmp,
+					out_snmp,
+					src_ip,
+					dst_ip
+				FROM (
+					SELECT
+						timeSlots(first_switched, toUInt32(least(if(last_switched > first_switched, last_switched - first_switched, 1), 86400)), %d) AS ts,
+						bytes,
+						pkts,
+						in_snmp,
+						out_snmp,
+						src_ip,
+						dst_ip
+					FROM ntopng.flows_raw
+					WHERE %s
+				)
+			)
+			WHERE bucket >= '%s' AND bucket <= '%s'
+			GROUP BY bucket
+			ORDER BY bucket ASC
+			LIMIT 1000
+			SETTINGS max_threads = 8
+		`, rxCol, txCol, bpsCol, stepSec, whereRaw, startStr, endStr)
+	}
+
+	var rollupConds []string
+	rollupConds = append(rollupConds, fmt.Sprintf("time_bucket >= '%s' AND time_bucket <= '%s'", startStr, endStr))
+	rollupConds = append(rollupConds, filterConds...)
+	whereRollup := strings.Join(rollupConds, " AND ")
+
+	rxCol := "toFloat64(0) AS rx_rate"
+	txCol := "toFloat64(0) AS tx_rate"
+	if req.IfIndex > 0 {
+		rxCol = fmt.Sprintf("toFloat64(round(sumIf(bytes, in_snmp = %d) * 8 / %d, 2)) AS rx_rate", req.IfIndex, stepSec)
+		txCol = fmt.Sprintf("toFloat64(round(sumIf(bytes, out_snmp = %d) * 8 / %d, 2)) AS tx_rate", req.IfIndex, stepSec)
+	} else {
+		rxCol = fmt.Sprintf("toFloat64(round(sumIf(bytes, %s) * 8 / %d, 2)) AS rx_rate", dstIntPred, stepSec)
+		txCol = fmt.Sprintf("toFloat64(round(sumIf(bytes, %s) * 8 / %d, 2)) AS tx_rate", srcIntPred, stepSec)
+	}
+	bpsCol := fmt.Sprintf("toFloat64(round(sum(bytes) * 8 / %d, 2)) AS bps_rate", stepSec)
+
+	return fmt.Sprintf(`
+		SELECT
+			toStartOfInterval(time_bucket, INTERVAL %d SECOND) AS bucket,
+			toUInt64(sum(bytes)) AS total_bytes,
+			toUInt64(sum(pkts)) AS total_pkts,
+			toUInt64(sum(flows)) AS flow_cnt,
+			%s, %s, %s
+		FROM ntopng.flows_5m
+		WHERE %s
+		GROUP BY bucket
+		ORDER BY bucket ASC
+		LIMIT 1000
+		SETTINGS optimize_aggregation_in_order = 1, max_threads = 8
+	`, stepSec, rxCol, txCol, bpsCol, whereRollup)
+}
+
 // QueryTrafficTrend handles intelligent routing based on time span
 func (r *ClickHouseRepo) QueryTrafficTrend(ctx context.Context, req model.TrendRequest) (*model.TrendResponse, error) {
 	startTime, endTime, duration := model.ParseTimeSpan(req.StartTime, req.EndTime)
@@ -255,129 +375,121 @@ func (r *ClickHouseRepo) QueryTrafficTrend(ctx context.Context, req model.TrendR
 			filterConds = append(filterConds, "proto = 1")
 		}
 	}
+	if sc := BuildScopeSQLPredicate(UserScopeFromContext(ctx), ""); sc != "" {
+		filterConds = append(filterConds, sc)
+	}
 
-	var sql string
-	if useRaw {
-		// Timeline slot distribution for long-lived flows:
-		// When FortiGate exports flows with long durations (e.g. 825s, 1800s),
-		// timeSlots() and arrayJoin() expand and distribute the volume and packets
-		// evenly across every time slot the flow was actively transmitting.
-		var rawConds []string
-		rawConds = append(rawConds, fmt.Sprintf("first_switched >= toDateTime('%s') - INTERVAL 24 HOUR AND first_switched <= '%s' AND last_switched >= '%s'", startStr, endStr, startStr))
-		rawConds = append(rawConds, filterConds...)
-		whereRaw := strings.Join(rawConds, " AND ")
+	extraCIDRs := r.loadExtraInternalCIDRs(ctx)
+	sql := buildTrendQuerySQL(useRaw, startStr, endStr, stepSec, req, filterConds, extraCIDRs)
 
-		rxCol := "toFloat64(0) AS rx_rate"
-		txCol := "toFloat64(0) AS tx_rate"
-		if req.IfIndex > 0 {
-			rxCol = fmt.Sprintf("toFloat64(round(sumIf(slot_bytes, in_snmp = %d) * 8 / %d, 2)) AS rx_rate", req.IfIndex, stepSec)
-			txCol = fmt.Sprintf("toFloat64(round(sumIf(slot_bytes, out_snmp = %d) * 8 / %d, 2)) AS tx_rate", req.IfIndex, stepSec)
-		} else {
-			rxCol = fmt.Sprintf("toFloat64(round(sumIf(slot_bytes, startsWith(dst_ip, '10.') OR startsWith(dst_ip, '172.') OR startsWith(dst_ip, '192.168.')) * 8 / %d, 2)) AS rx_rate", stepSec)
-			txCol = fmt.Sprintf("toFloat64(round(sumIf(slot_bytes, startsWith(src_ip, '10.') OR startsWith(src_ip, '172.') OR startsWith(src_ip, '192.168.')) * 8 / %d, 2)) AS tx_rate", stepSec)
-		}
-		bpsCol := fmt.Sprintf("toFloat64(round(sum(slot_bytes) * 8 / %d, 2)) AS bps_rate", stepSec)
-
-		sql = fmt.Sprintf(`
-			SELECT
-				bucket,
-				toUInt64(sum(slot_bytes)) AS total_bytes,
-				toUInt64(sum(slot_pkts)) AS total_pkts,
-				toUInt64(count()) AS flow_cnt,
-				%s, %s, %s
-			FROM (
-				SELECT
-					arrayJoin(timeSlots(first_switched, toUInt32(least(if(last_switched > first_switched, last_switched - first_switched, 1), 86400)), %d)) AS bucket,
-					toUInt64(bytes / greatest(length(timeSlots(first_switched, toUInt32(least(if(last_switched > first_switched, last_switched - first_switched, 1), 86400)), %d)), 1)) AS slot_bytes,
-					toUInt64(pkts / greatest(length(timeSlots(first_switched, toUInt32(least(if(last_switched > first_switched, last_switched - first_switched, 1), 86400)), %d)), 1)) AS slot_pkts,
-					in_snmp,
-					out_snmp,
-					src_ip,
-					dst_ip
-				FROM ntopng.flows_raw
-				WHERE %s
-			)
-			WHERE bucket >= '%s' AND bucket <= '%s'
-			GROUP BY bucket
-			ORDER BY bucket ASC
-			LIMIT 1000
-			SETTINGS max_threads = 8
-		`, rxCol, txCol, bpsCol, stepSec, stepSec, stepSec, whereRaw, startStr, endStr)
-	} else {
-		var rollupConds []string
-		rollupConds = append(rollupConds, fmt.Sprintf("time_bucket >= '%s' AND time_bucket <= '%s'", startStr, endStr))
-		rollupConds = append(rollupConds, filterConds...)
-		whereRollup := strings.Join(rollupConds, " AND ")
-
-		rxCol := "toFloat64(0) AS rx_rate"
-		txCol := "toFloat64(0) AS tx_rate"
-		if req.IfIndex > 0 {
-			rxCol = fmt.Sprintf("toFloat64(round(sumIf(bytes, in_snmp = %d) * 8 / %d, 2)) AS rx_rate", req.IfIndex, stepSec)
-			txCol = fmt.Sprintf("toFloat64(round(sumIf(bytes, out_snmp = %d) * 8 / %d, 2)) AS tx_rate", req.IfIndex, stepSec)
-		} else {
-			rxCol = fmt.Sprintf("toFloat64(round(sumIf(bytes, startsWith(dst_ip, '10.') OR startsWith(dst_ip, '172.') OR startsWith(dst_ip, '192.168.')) * 8 / %d, 2)) AS rx_rate", stepSec)
-			txCol = fmt.Sprintf("toFloat64(round(sumIf(bytes, startsWith(src_ip, '10.') OR startsWith(src_ip, '172.') OR startsWith(src_ip, '192.168.')) * 8 / %d, 2)) AS tx_rate", stepSec)
-		}
-		bpsCol := fmt.Sprintf("toFloat64(round(sum(bytes) * 8 / %d, 2)) AS bps_rate", stepSec)
-
-		sql = fmt.Sprintf(`
-			SELECT
-				toStartOfInterval(time_bucket, INTERVAL %d SECOND) AS bucket,
-				toUInt64(sum(bytes)) AS total_bytes,
-				toUInt64(sum(pkts)) AS total_pkts,
-				toUInt64(sum(flows)) AS flow_cnt,
-				%s, %s, %s
-			FROM ntopng.flows_5m
-			WHERE %s
-			GROUP BY bucket
-			ORDER BY bucket ASC
-			LIMIT 1000
-			SETTINGS optimize_aggregation_in_order = 1, max_threads = 8
-		`, stepSec, rxCol, txCol, bpsCol, whereRollup)
+	// Optional historical baseline comparison ("yesterday" = -24h, "last_week" = -7d)
+	var compareShift time.Duration
+	var compareLabel string
+	switch strings.ToLower(strings.TrimSpace(req.Compare)) {
+	case "yesterday", "1d":
+		compareShift = 24 * time.Hour
+		compareLabel = "昨日同期基线 (-24h)"
+	case "last_week", "7d", "week":
+		compareShift = 7 * 24 * time.Hour
+		compareLabel = "上周同期基线 (-7d)"
 	}
 
 	startQ := time.Now()
-	rows, err := r.conn.Query(ctx, sql, filterArgs...)
-	if err != nil {
-		return nil, fmt.Errorf("trend query error: %w", err)
+	var (
+		wg          sync.WaitGroup
+		points      []model.TrendPoint
+		bpsList     []float64
+		totalBytes  uint64
+		totalFlows  uint64
+		maxBps      float64
+		mainErr     error
+		cmpMap      = make(map[string][3]float64) // shifted timestamp -> [tx, rx, total]
+		cmpTotBytes uint64
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rows, qErr := r.conn.Query(ctx, sql, filterArgs...)
+		if qErr != nil {
+			mainErr = fmt.Errorf("trend query error: %w", qErr)
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var bucket time.Time
+			var b, p, f uint64
+			var rxBps, txBps, bps float64
+			if err := rows.Scan(&bucket, &b, &p, &f, &rxBps, &txBps, &bps); err != nil {
+				continue
+			}
+			totalBytes += b
+			totalFlows += f
+			pps := float64(p) / float64(stepSec)
+			if bps > maxBps {
+				maxBps = bps
+			}
+			bpsList = append(bpsList, bps)
+			if rxBps == 0 && txBps == 0 && bps > 0 {
+				rxBps = bps * 0.5
+				txBps = bps * 0.5
+			}
+			points = append(points, model.TrendPoint{
+				Timestamp: bucket.Format("2006-01-02 15:04:05"),
+				TxBps:     txBps,
+				RxBps:     rxBps,
+				TotalBps:  bps,
+				Pps:       pps,
+				Flows:     f,
+			})
+		}
+		if rErr := rows.Err(); rErr != nil {
+			mainErr = fmt.Errorf("trend query stream error: %w", rErr)
+			return
+		}
+	}()
+
+	if compareShift > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cmpStart := startTime.Add(-compareShift)
+			cmpEnd := endTime.Add(-compareShift)
+			// Shifted 7d baselines older than raw TTL automatically route to flows_5m if needed
+			cmpUseRaw := useRaw && compareShift <= 24*time.Hour
+			cmpSQL := buildTrendQuerySQL(cmpUseRaw, cmpStart.Format("2006-01-02 15:04:05"), cmpEnd.Format("2006-01-02 15:04:05"), stepSec, req, filterConds, extraCIDRs)
+			cRows, cErr := r.conn.Query(ctx, cmpSQL, filterArgs...)
+			if cErr != nil {
+				return
+			}
+			defer cRows.Close()
+			for cRows.Next() {
+				var bucket time.Time
+				var b, p, f uint64
+				var rxBps, txBps, bps float64
+				if err := cRows.Scan(&bucket, &b, &p, &f, &rxBps, &txBps, &bps); err != nil {
+					continue
+				}
+				cmpTotBytes += b
+				alignedTS := bucket.Add(compareShift).Format("2006-01-02 15:04:05")
+				cmpMap[alignedTS] = [3]float64{txBps, rxBps, bps}
+			}
+		}()
 	}
-	defer rows.Close()
 
-	var points []model.TrendPoint
-	var bpsList []float64
-	var totalBytesSum uint64
-	var totalFlowsSum uint64
-	var maxBps float64
+	wg.Wait()
+	if mainErr != nil {
+		return nil, mainErr
+	}
 
-	for rows.Next() {
-		var bucket time.Time
-		var b, p, f uint64
-		var rxBps, txBps, bps float64
-		if err := rows.Scan(&bucket, &b, &p, &f, &rxBps, &txBps, &bps); err != nil {
-			continue
+	if compareShift > 0 && len(cmpMap) > 0 {
+		for i := range points {
+			if vals, ok := cmpMap[points[i].Timestamp]; ok {
+				points[i].CompareTxBps = vals[0]
+				points[i].CompareRxBps = vals[1]
+				points[i].CompareTotalBps = vals[2]
+			}
 		}
-		totalBytesSum += b
-		totalFlowsSum += f
-
-		pps := float64(p) / float64(stepSec)
-		if bps > maxBps {
-			maxBps = bps
-		}
-		bpsList = append(bpsList, bps)
-
-		if rxBps == 0 && txBps == 0 && bps > 0 {
-			rxBps = bps * 0.5
-			txBps = bps * 0.5
-		}
-
-		points = append(points, model.TrendPoint{
-			Timestamp: bucket.Format("2006-01-02 15:04:05"),
-			TxBps:     txBps,
-			RxBps:     rxBps,
-			TotalBps:  bps,
-			Pps:       pps,
-			Flows:     f,
-		})
 	}
 
 	queryDurMs := float64(time.Since(startQ).Microseconds()) / 1000.0
@@ -398,7 +510,7 @@ func (r *ClickHouseRepo) QueryTrafficTrend(ctx context.Context, req model.TrendR
 
 	var avgBps float64
 	if len(points) > 0 {
-		avgBps = float64(totalBytesSum*8) / (float64(len(points) * stepSec))
+		avgBps = float64(totalBytes*8) / (float64(len(points) * stepSec))
 	}
 
 	ds := "flows_raw (High Precision)"
@@ -407,14 +519,16 @@ func (r *ClickHouseRepo) QueryTrafficTrend(ctx context.Context, req model.TrendR
 	}
 
 	return &model.TrendResponse{
-		DataSource:  ds,
-		Points:      points,
-		TotalBytes:  totalBytesSum,
-		TotalFlows:  totalFlowsSum,
-		P95Bps:      p95Bps,
-		MaxBps:      maxBps,
-		AvgBps:      avgBps,
-		QueryTimeMs: queryDurMs,
+		DataSource:        ds,
+		Points:            points,
+		TotalBytes:        totalBytes,
+		TotalFlows:        totalFlows,
+		P95Bps:            p95Bps,
+		MaxBps:            maxBps,
+		AvgBps:            avgBps,
+		CompareLabel:      compareLabel,
+		CompareTotalBytes: cmpTotBytes,
+		QueryTimeMs:       queryDurMs,
 	}, nil
 }
 
@@ -426,8 +540,10 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 
 	useRaw := duration <= 24*time.Hour
 	tableName := "ntopng.flows_5m"
+	flowExpr := "sum(f.flows)"
 	if useRaw {
 		tableName = "ntopng.flows_raw"
+		flowExpr = "count()"
 	}
 
 	limit := req.Limit
@@ -469,24 +585,39 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 	} else if req.Direction == "outbound" {
 		conds = append(conds, "f.out_snmp > 0")
 	}
+	if sc := BuildScopeSQLPredicate(UserScopeFromContext(ctx), "f"); sc != "" {
+		conds = append(conds, sc)
+	}
 	whereClause := strings.Join(conds, " AND ")
 
+	dim := strings.ToLower(strings.TrimSpace(req.Dimension))
+	if dim == "" || dim == "ip" {
+		switch strings.ToLower(strings.TrimSpace(req.IPMode)) {
+		case "dst", "dst_ip":
+			dim = "dst_ip"
+		case "pair", "session_pair":
+			dim = "session_pair"
+		default:
+			dim = "src_ip"
+		}
+	}
+
 	var sql string
-	switch req.Dimension {
+	switch dim {
 	case "port":
 		sql = fmt.Sprintf(`
 			SELECT
 				toString(f.dst_port) AS k,
 				concat(if(f.proto=6, 'TCP/', if(f.proto=17, 'UDP/', 'Proto/')), toString(f.dst_port)) AS lbl,
 				sum(f.bytes) AS vol,
-				count() AS fl
+				toUInt64(%s) AS fl
 			FROM %s AS f
 			WHERE %s
 			GROUP BY f.proto, f.dst_port
 			ORDER BY vol DESC
 			LIMIT %d
 			SETTINGS max_threads = 8
-		`, tableName, whereClause, limit)
+		`, flowExpr, tableName, whereClause, limit)
 
 	case "app":
 		sql = fmt.Sprintf(`
@@ -500,7 +631,7 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 					f.proto,
 					f.dst_port,
 					sum(f.bytes) AS vol,
-					count() AS fl
+					toUInt64(%s) AS fl
 				FROM %s AS f
 				WHERE %s
 				GROUP BY f.proto, f.dst_port
@@ -510,7 +641,7 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 			LEFT JOIN ntopng.app_mapping AS m ON t.proto = m.proto AND t.dst_port = m.port
 			ORDER BY t.vol DESC
 			SETTINGS max_threads = 8
-		`, tableName, whereClause, limit)
+		`, flowExpr, tableName, whereClause, limit)
 
 	case "business_group":
 		sql = fmt.Sprintf(`
@@ -523,7 +654,7 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 				SELECT
 					f.src_ip,
 					sum(f.bytes) AS bytes,
-					count() AS fl
+					toUInt64(%s) AS fl
 				FROM %s AS f
 				WHERE %s
 				GROUP BY f.src_ip
@@ -537,7 +668,7 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 			ORDER BY vol DESC
 			LIMIT %d
 			SETTINGS max_threads = 8
-		`, tableName, whereClause, limit)
+		`, flowExpr, tableName, whereClause, limit)
 
 	case "interface":
 		sql = fmt.Sprintf(`
@@ -558,7 +689,7 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 					f.in_snmp,
 					f.out_snmp,
 					sum(f.bytes) AS vol,
-					count() AS fl
+					toUInt64(%s) AS fl
 				FROM %s AS f
 				WHERE %s
 				GROUP BY f.exporter_ip, f.in_snmp, f.out_snmp
@@ -570,9 +701,74 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 			LEFT JOIN (SELECT * FROM ntopng.device_interfaces FINAL) AS out_if ON t.exporter_ip = out_if.exporter_ip AND t.out_snmp = out_if.if_index
 			ORDER BY t.vol DESC
 			SETTINGS max_threads = 8
-		`, tableName, whereClause, limit)
+		`, flowExpr, tableName, whereClause, limit)
 
-	default: // "ip"
+	case "dst_ip":
+		sql = fmt.Sprintf(`
+			SELECT
+				t.dst_ip AS k,
+				concat(
+					t.dst_ip, ' [',
+					if(d.device_name != '', d.device_name, t.exporter_ip),
+					' | 接口: ',
+					if(in_if.display_name != '', in_if.display_name, if(in_if.if_name != '', in_if.if_name, concat('#', toString(t.in_snmp)))),
+					' → ',
+					if(out_if.display_name != '', out_if.display_name, if(out_if.if_name != '', out_if.if_name, concat('#', toString(t.out_snmp)))),
+					']'
+				) AS lbl,
+				t.vol,
+				t.fl
+			FROM (
+				SELECT
+					f.dst_ip,
+					any(f.exporter_ip) AS exporter_ip,
+					any(f.in_snmp) AS in_snmp,
+					any(f.out_snmp) AS out_snmp,
+					sum(f.bytes) AS vol,
+					toUInt64(%s) AS fl
+				FROM %s AS f
+				WHERE %s
+				GROUP BY f.dst_ip
+				ORDER BY vol DESC
+				LIMIT %d
+			) AS t
+			LEFT JOIN (SELECT * FROM ntopng.exporter_devices FINAL) AS d ON t.exporter_ip = d.exporter_ip
+			LEFT JOIN (SELECT * FROM ntopng.device_interfaces FINAL) AS in_if ON t.exporter_ip = in_if.exporter_ip AND t.in_snmp = in_if.if_index
+			LEFT JOIN (SELECT * FROM ntopng.device_interfaces FINAL) AS out_if ON t.exporter_ip = out_if.exporter_ip AND t.out_snmp = out_if.if_index
+			ORDER BY t.vol DESC
+			SETTINGS max_threads = 8
+		`, flowExpr, tableName, whereClause, limit)
+
+	case "pair", "session_pair":
+		sql = fmt.Sprintf(`
+			SELECT
+				concat(t.src_ip, '|', t.dst_ip) AS k,
+				concat(
+					t.src_ip, ' ↔ ', t.dst_ip, ' [',
+					if(d.device_name != '', d.device_name, t.exporter_ip),
+					']'
+				) AS lbl,
+				t.vol,
+				t.fl
+			FROM (
+				SELECT
+					f.src_ip,
+					f.dst_ip,
+					any(f.exporter_ip) AS exporter_ip,
+					sum(f.bytes) AS vol,
+					toUInt64(%s) AS fl
+				FROM %s AS f
+				WHERE %s
+				GROUP BY f.src_ip, f.dst_ip
+				ORDER BY vol DESC
+				LIMIT %d
+			) AS t
+			LEFT JOIN (SELECT * FROM ntopng.exporter_devices FINAL) AS d ON t.exporter_ip = d.exporter_ip
+			ORDER BY t.vol DESC
+			SETTINGS max_threads = 8
+		`, flowExpr, tableName, whereClause, limit)
+
+	default: // "src_ip" / "ip"
 		sql = fmt.Sprintf(`
 			SELECT
 				t.src_ip AS k,
@@ -594,7 +790,7 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 					any(f.in_snmp) AS in_snmp,
 					any(f.out_snmp) AS out_snmp,
 					sum(f.bytes) AS vol,
-					count() AS fl
+					toUInt64(%s) AS fl
 				FROM %s AS f
 				WHERE %s
 				GROUP BY f.src_ip
@@ -606,7 +802,7 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 			LEFT JOIN (SELECT * FROM ntopng.device_interfaces FINAL) AS out_if ON t.exporter_ip = out_if.exporter_ip AND t.out_snmp = out_if.if_index
 			ORDER BY t.vol DESC
 			SETTINGS max_threads = 8
-		`, tableName, whereClause, limit)
+		`, flowExpr, tableName, whereClause, limit)
 	}
 
 	startQ := time.Now()
@@ -633,6 +829,9 @@ func (r *ClickHouseRepo) QueryTopN(ctx context.Context, req model.TopNRequest) (
 			Formatted: formatBytes(vol),
 			Flows:     fl,
 		})
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, fmt.Errorf("topn query stream error: %w", rErr)
 	}
 
 	for i := range items {
@@ -677,6 +876,9 @@ func (r *ClickHouseRepo) QuerySankey(ctx context.Context, req model.SankeyReques
 	}
 	if req.Port > 0 {
 		conds = append(conds, fmt.Sprintf("dst_port = %d", req.Port))
+	}
+	if sc := BuildScopeSQLPredicate(UserScopeFromContext(ctx), ""); sc != "" {
+		conds = append(conds, sc)
 	}
 	whereClause := strings.Join(conds, " AND ")
 
@@ -772,6 +974,9 @@ func (r *ClickHouseRepo) QuerySankey(ctx context.Context, req model.SankeyReques
 		// Link 2: app -> dst
 		linkMap[linkKey{source: appLabel, target: dstNode}] += vol
 	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, fmt.Errorf("sankey query stream error: %w", rErr)
+	}
 
 	var nodes []model.SankeyNode
 	for k := range nodeMap {
@@ -819,6 +1024,7 @@ func (r *ClickHouseRepo) EnsureConfigTables(ctx context.Context) error {
 	_ = r.conn.Exec(ctx, "ALTER TABLE ntopng.exporter_devices ADD COLUMN IF NOT EXISTS admin String")
 	_ = r.conn.Exec(ctx, "ALTER TABLE ntopng.exporter_devices ADD COLUMN IF NOT EXISTS snmp_community String")
 	_ = r.conn.Exec(ctx, "ALTER TABLE ntopng.exporter_devices ADD COLUMN IF NOT EXISTS snmp_version String DEFAULT '2c'")
+	_ = r.conn.Exec(ctx, "ALTER TABLE ntopng.exporter_devices ADD COLUMN IF NOT EXISTS sampling_rate UInt32 DEFAULT 0")
 
 	t2 := `
 		CREATE TABLE IF NOT EXISTS ntopng.device_interfaces
@@ -994,7 +1200,14 @@ func (r *ClickHouseRepo) EnsureConfigTables(ctx context.Context) error {
 			('ldap_bind_dn', '', 'LDAP 管理员或只读代理 Bind DN'),
 			('ldap_bind_password', '', 'LDAP 只读代理密码'),
 			('ldap_user_filter', '(&(objectClass=user)(sAMAccountName=%s))', '用户查找过滤规则表达式'),
-			('ldap_default_role', 'admin', 'LDAP 域用户登录后默认分配角色')
+			('ldap_default_role', 'admin', 'LDAP 域用户登录后默认分配角色'),
+			('port_scan_threshold', '100', '单源端口扫描报警阈值 (端口数 / 2分钟)'),
+			('silence_minutes', '5', 'Flow 断流静默检测超时 (分钟)'),
+			('notify_enabled', 'false', '是否启用告警通知推送'),
+			('notify_channel', 'wecom', '通知渠道类型 (wecom/feishu/dingtalk/slack/webhook)'),
+			('notify_webhook_url', '', '告警推送 Webhook URL'),
+			('notify_webhook_secret', '', '告警推送加签密钥或 Bearer Token'),
+			('notify_on_resolve', 'true', '告警恢复时是否发送恢复通知')
 		`)
 		_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.system_configs FINAL")
 	}
@@ -1048,6 +1261,14 @@ func (r *ClickHouseRepo) EnsureConfigTables(ctx context.Context) error {
 	_ = r.conn.Exec(ctx, tIPHosts)
 	_ = r.conn.Exec(ctx, "ALTER TABLE ntopng.business_groups ADD COLUMN IF NOT EXISTS source LowCardinality(String) DEFAULT 'Local'")
 
+	// Ensure alert_rules and alert_events tables exist and seed built-in practical rules
+	if err := r.ensureAlertTables(ctx); err != nil {
+		log.Printf("[WARN] Failed to ensure alert tables: %v", err)
+	}
+	if err := r.ensureGovernanceTables(ctx); err != nil {
+		log.Printf("[WARN] Failed to ensure governance tables: %v", err)
+	}
+
 	return nil
 }
 
@@ -1061,9 +1282,16 @@ func (r *ClickHouseRepo) GetSystemConfigs(ctx context.Context) (map[string]strin
 		"ldap_url":           "ldap://ad.example.com:389",
 		"ldap_base_dn":       "dc=example,dc=com",
 		"ldap_bind_dn":       "",
-		"ldap_bind_password": "",
-		"ldap_user_filter":   "(&(objectClass=user)(sAMAccountName=%s))",
-		"ldap_default_role":  "admin",
+		"ldap_bind_password":  "",
+		"ldap_user_filter":    "(&(objectClass=user)(sAMAccountName=%s))",
+		"ldap_default_role":   "admin",
+		"port_scan_threshold": "100",
+		"silence_minutes":     "5",
+		"notify_enabled":      "false",
+		"notify_channel":      "wecom",
+		"notify_webhook_url":  "",
+		"notify_webhook_secret": "",
+		"notify_on_resolve":   "true",
 	}
 
 	rows, err := r.conn.Query(ctx, "SELECT config_key, config_value FROM ntopng.system_configs FINAL")
@@ -1094,29 +1322,36 @@ func (r *ClickHouseRepo) SaveSystemConfigs(ctx context.Context, configs map[stri
 
 // GetUser fetches user by username from ntopng.system_users
 func (r *ClickHouseRepo) GetUser(ctx context.Context, username string) (*model.SystemUser, error) {
-	query := `SELECT username, password_hash, display_name, role, auth_type, created_at, updated_at 
+	query := `SELECT username, password_hash, display_name, role, auth_type,
+	                 ifNull(allowed_exporters, ''), ifNull(allowed_subnets, ''),
+	                 created_at, updated_at 
 	          FROM ntopng.system_users FINAL WHERE username = ? LIMIT 1`
 	var u model.SystemUser
+	var expCSV, subCSV string
 	err := r.conn.QueryRow(ctx, query, username).Scan(
 		&u.Username,
 		&u.PasswordHash,
 		&u.DisplayName,
 		&u.Role,
 		&u.AuthType,
+		&expCSV,
+		&subCSV,
 		&u.CreatedAt,
 		&u.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	u.AllowedExporters = splitCSV(expCSV)
+	u.AllowedSubnets = splitCSV(subCSV)
 	return &u, nil
 }
 
 // SaveUser creates or updates a system user
 func (r *ClickHouseRepo) SaveUser(ctx context.Context, u *model.SystemUser) error {
-	query := `INSERT INTO ntopng.system_users (username, password_hash, display_name, role, auth_type, updated_at) 
-	          VALUES (?, ?, ?, ?, ?, now())`
-	err := r.conn.Exec(ctx, query, u.Username, u.PasswordHash, u.DisplayName, u.Role, u.AuthType)
+	query := `INSERT INTO ntopng.system_users (username, password_hash, display_name, role, auth_type, allowed_exporters, allowed_subnets, updated_at) 
+	          VALUES (?, ?, ?, ?, ?, ?, ?, now())`
+	err := r.conn.Exec(ctx, query, u.Username, u.PasswordHash, u.DisplayName, u.Role, u.AuthType, joinCSV(u.AllowedExporters), joinCSV(u.AllowedSubnets))
 	if err != nil {
 		return err
 	}
@@ -1136,7 +1371,7 @@ func (r *ClickHouseRepo) UpdateUserPassword(ctx context.Context, username string
 
 // GetAllUsers retrieves all system users from ntopng.system_users
 func (r *ClickHouseRepo) GetAllUsers(ctx context.Context) ([]model.UserConfigItem, error) {
-	rows, err := r.conn.Query(ctx, "SELECT username, password_hash, display_name, role, auth_type FROM ntopng.system_users FINAL ORDER BY username ASC")
+	rows, err := r.conn.Query(ctx, "SELECT username, password_hash, display_name, role, auth_type, ifNull(allowed_exporters, ''), ifNull(allowed_subnets, '') FROM ntopng.system_users FINAL ORDER BY username ASC")
 	if err != nil {
 		return nil, err
 	}
@@ -1145,7 +1380,10 @@ func (r *ClickHouseRepo) GetAllUsers(ctx context.Context) ([]model.UserConfigIte
 	var list []model.UserConfigItem
 	for rows.Next() {
 		var u model.UserConfigItem
-		if err := rows.Scan(&u.Username, &u.PasswordHash, &u.DisplayName, &u.Role, &u.AuthType); err == nil && u.Username != "" {
+		var expCSV, subCSV string
+		if err := rows.Scan(&u.Username, &u.PasswordHash, &u.DisplayName, &u.Role, &u.AuthType, &expCSV, &subCSV); err == nil && u.Username != "" {
+			u.AllowedExporters = splitCSV(expCSV)
+			u.AllowedSubnets = splitCSV(subCSV)
 			list = append(list, u)
 		}
 	}
@@ -1222,7 +1460,7 @@ func (r *ClickHouseRepo) GetAllIPHostsForExport(ctx context.Context) ([]model.IP
 
 
 func (r *ClickHouseRepo) GetBusinessGroups(ctx context.Context) ([]model.BusinessGroup, error) {
-	rows, err := r.conn.Query(ctx, "SELECT group_id, group_name, cidr, department, if(source != '', source, 'Local') FROM ntopng.business_groups FINAL ORDER BY group_id")
+	rows, err := r.conn.Query(ctx, "SELECT group_id, group_name, cidr, department, if(source != '', source, 'Local'), ifNull(site, ''), ifNull(tenant, ''), ifNull(role, '') FROM ntopng.business_groups FINAL ORDER BY group_id")
 	if err != nil {
 		return nil, err
 	}
@@ -1231,7 +1469,7 @@ func (r *ClickHouseRepo) GetBusinessGroups(ctx context.Context) ([]model.Busines
 	var list []model.BusinessGroup
 	for rows.Next() {
 		var item model.BusinessGroup
-		if err := rows.Scan(&item.GroupID, &item.GroupName, &item.CIDR, &item.Department, &item.Source); err == nil {
+		if err := rows.Scan(&item.GroupID, &item.GroupName, &item.CIDR, &item.Department, &item.Source, &item.Site, &item.Tenant, &item.Role); err == nil {
 			list = append(list, item)
 		}
 	}
@@ -1258,10 +1496,11 @@ func (r *ClickHouseRepo) SaveBusinessGroup(ctx context.Context, bg model.Busines
 	if bg.Source == "" {
 		bg.Source = "Local"
 	}
-	err := r.conn.Exec(ctx, "INSERT INTO ntopng.business_groups (group_id, group_name, cidr, department, source) VALUES (?, ?, ?, ?, ?)",
-		bg.GroupID, bg.GroupName, bg.CIDR, bg.Department, bg.Source)
+	err := r.conn.Exec(ctx, "INSERT INTO ntopng.business_groups (group_id, group_name, cidr, department, source, site, tenant, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		bg.GroupID, bg.GroupName, bg.CIDR, bg.Department, bg.Source, bg.Site, bg.Tenant, bg.Role)
 	if err == nil {
 		_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.business_groups FINAL")
+		r.InvalidateSubnetsSummaryCache()
 	}
 	return err
 }
@@ -1272,7 +1511,37 @@ func (r *ClickHouseRepo) DeleteBusinessGroup(ctx context.Context, groupID uint32
 		err = r.conn.Exec(ctx, "ALTER TABLE ntopng.business_groups DELETE WHERE group_id = ?", groupID)
 	}
 	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.business_groups FINAL")
+	r.InvalidateSubnetsSummaryCache()
 	return err
+}
+
+// DeleteNetboxBusinessGroupsByCIDRs removes NetBox-synced prefixes deleted upstream without touching Local subnets.
+func (r *ClickHouseRepo) DeleteNetboxBusinessGroupsByCIDRs(ctx context.Context, cidrs []string) (int, error) {
+	var valid []string
+	var placeholders []string
+	var args []interface{}
+	for _, raw := range cidrs {
+		norm, _, err := ValidateIPOrCIDR(raw, true)
+		if err != nil || norm == "" {
+			continue
+		}
+		valid = append(valid, norm)
+		placeholders = append(placeholders, "?")
+		args = append(args, norm)
+	}
+	if len(valid) == 0 {
+		return 0, nil
+	}
+	delSQL := fmt.Sprintf("ALTER TABLE ntopng.business_groups DELETE WHERE source = 'Netbox' AND cidr IN (%s) SETTINGS mutations_sync = 1", strings.Join(placeholders, ","))
+	if err := r.conn.Exec(ctx, delSQL, args...); err != nil {
+		fallbackSQL := fmt.Sprintf("ALTER TABLE ntopng.business_groups DELETE WHERE source = 'Netbox' AND cidr IN (%s)", strings.Join(placeholders, ","))
+		if err2 := r.conn.Exec(ctx, fallbackSQL, args...); err2 != nil {
+			return 0, err2
+		}
+	}
+	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.business_groups FINAL")
+	r.InvalidateSubnetsSummaryCache()
+	return len(valid), nil
 }
 
 // GetIPHosts queries 32-bit hosts with filtering, search, and pagination
@@ -1387,8 +1656,47 @@ func (r *ClickHouseRepo) DeleteIPHost(ctx context.Context, ip string) error {
 	return err
 }
 
-// BatchSaveIPHosts batch inserts IP hosts into ntopng.ip_hosts
+// DeleteNetboxIPHosts deletes NetBox-synced IP hosts removed upstream without touching Local overrides.
+func (r *ClickHouseRepo) DeleteNetboxIPHosts(ctx context.Context, ips []string) (int, error) {
+	var valid []string
+	var placeholders []string
+	var args []interface{}
+	for _, raw := range ips {
+		norm, isCIDR, err := ValidateIPOrCIDR(raw, false)
+		if err != nil || norm == "" || isCIDR {
+			continue
+		}
+		valid = append(valid, norm)
+		placeholders = append(placeholders, "?")
+		args = append(args, norm)
+	}
+	if len(valid) == 0 {
+		return 0, nil
+	}
+	delSQL := fmt.Sprintf("ALTER TABLE ntopng.ip_hosts DELETE WHERE source = 'Netbox' AND ip IN (%s) SETTINGS mutations_sync = 1", strings.Join(placeholders, ","))
+	if err := r.conn.Exec(ctx, delSQL, args...); err != nil {
+		fallbackSQL := fmt.Sprintf("ALTER TABLE ntopng.ip_hosts DELETE WHERE source = 'Netbox' AND ip IN (%s)", strings.Join(placeholders, ","))
+		if err2 := r.conn.Exec(ctx, fallbackSQL, args...); err2 != nil {
+			return 0, err2
+		}
+	}
+	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.ip_hosts FINAL")
+	return len(valid), nil
+}
+
+// BatchSaveIPHosts batch inserts IP hosts into ntopng.ip_hosts (calls OPTIMIZE once at the end).
 func (r *ClickHouseRepo) BatchSaveIPHosts(ctx context.Context, hosts []model.IPHost) error {
+	if err := r.BatchSaveIPHostsNoOptimize(ctx, hosts); err != nil {
+		return err
+	}
+	if len(hosts) > 0 {
+		_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.ip_hosts FINAL")
+	}
+	return nil
+}
+
+// BatchSaveIPHostsNoOptimize inserts a batch of IP hosts without triggering an immediate OPTIMIZE merge.
+func (r *ClickHouseRepo) BatchSaveIPHostsNoOptimize(ctx context.Context, hosts []model.IPHost) error {
 	if len(hosts) == 0 {
 		return nil
 	}
@@ -1409,8 +1717,12 @@ func (r *ClickHouseRepo) BatchSaveIPHosts(ctx context.Context, hosts []model.IPH
 	if err := batch.Send(); err != nil {
 		return fmt.Errorf("batch send failed: %w", err)
 	}
-	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.ip_hosts FINAL")
 	return nil
+}
+
+// OptimizeIPHosts consolidates ReplacingMergeTree parts once after multi-batch writes finish.
+func (r *ClickHouseRepo) OptimizeIPHosts(ctx context.Context) {
+	_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.ip_hosts FINAL")
 }
 
 // GetAllIPHostsMap loads all IP host mappings into memory separated by source
@@ -1505,7 +1817,8 @@ func (r *ClickHouseRepo) GetExporterDevices(ctx context.Context) ([]model.Export
 			ifNull(location, ''),
 			ifNull(admin, ''),
 			ifNull(snmp_community, ''),
-			ifNull(snmp_version, '2c')
+			ifNull(snmp_version, '2c'),
+			ifNull(sampling_rate, 0)
 		FROM ntopng.exporter_devices FINAL
 		ORDER BY exporter_ip ASC
 	`
@@ -1518,11 +1831,21 @@ func (r *ClickHouseRepo) GetExporterDevices(ctx context.Context) ([]model.Export
 	var list []model.ExporterDevice
 	for rows.Next() {
 		var item model.ExporterDevice
-		if err := rows.Scan(&item.ExporterIP, &item.DeviceName, &item.DeviceType, &item.Description, &item.Location, &item.Admin, &item.SNMPCommunity, &item.SNMPVersion); err == nil {
+		if err := rows.Scan(&item.ExporterIP, &item.DeviceName, &item.DeviceType, &item.Description, &item.Location, &item.Admin, &item.SNMPCommunity, &item.SNMPVersion, &item.SamplingRate); err == nil {
 			list = append(list, item)
 		}
 	}
 	return list, nil
+}
+
+func (r *ClickHouseRepo) ExporterExists(ctx context.Context, exporterIP string) (bool, error) {
+	cleanIP, _, err := ValidateIPOrCIDR(exporterIP, false)
+	if err != nil || cleanIP == "" {
+		return false, err
+	}
+	var cnt uint64
+	err = r.conn.QueryRow(ctx, "SELECT count() FROM ntopng.exporter_devices FINAL WHERE exporter_ip = ?", cleanIP).Scan(&cnt)
+	return cnt > 0, err
 }
 
 func (r *ClickHouseRepo) SaveExporterDevice(ctx context.Context, dev model.ExporterDevice) error {
@@ -1537,8 +1860,8 @@ func (r *ClickHouseRepo) SaveExporterDevice(ctx context.Context, dev model.Expor
 	if dev.SNMPVersion == "" {
 		dev.SNMPVersion = "2c"
 	}
-	err = r.conn.Exec(ctx, "INSERT INTO ntopng.exporter_devices (exporter_ip, device_name, device_type, description, location, admin, snmp_community, snmp_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		dev.ExporterIP, dev.DeviceName, dev.DeviceType, dev.Description, dev.Location, dev.Admin, dev.SNMPCommunity, dev.SNMPVersion)
+	err = r.conn.Exec(ctx, "INSERT INTO ntopng.exporter_devices (exporter_ip, device_name, device_type, description, location, admin, snmp_community, snmp_version, sampling_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		dev.ExporterIP, dev.DeviceName, dev.DeviceType, dev.Description, dev.Location, dev.Admin, dev.SNMPCommunity, dev.SNMPVersion, dev.SamplingRate)
 	if err == nil {
 		_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.exporter_devices FINAL")
 		// Clear tombstone if previously deleted
@@ -1635,86 +1958,147 @@ func (r *ClickHouseRepo) GetActiveInterfacesForExporter(ctx context.Context, ip 
 	return ifIndices, nil
 }
 
+type ipTrafficStat struct {
+	ip    string
+	bytes uint64
+	flows uint64
+}
+
+func aggregateSubnetsByIPStats(groups []model.BusinessGroup, ipStats []ipTrafficStat) []model.SubnetSummaryItem {
+	type parsedGroup struct {
+		group model.BusinessGroup
+		ipNet *net.IPNet
+	}
+	parsed := make([]parsedGroup, 0, len(groups))
+	for _, g := range groups {
+		cidr := strings.TrimSpace(g.CIDR)
+		if cidr != "" && !strings.Contains(cidr, "/") {
+			cidr += "/32"
+		}
+		_, ipNet, err := net.ParseCIDR(cidr)
+		parsed = append(parsed, parsedGroup{group: g, ipNet: func() *net.IPNet {
+			if err != nil {
+				return nil
+			}
+			return ipNet
+		}()})
+	}
+
+	bytesByIdx := make([]uint64, len(parsed))
+	flowsByIdx := make([]uint64, len(parsed))
+	activeSet := make([]map[string]struct{}, len(parsed))
+	for i := range parsed {
+		activeSet[i] = make(map[string]struct{})
+	}
+
+	var grandTotalBytes uint64
+	for _, st := range ipStats {
+		parsedIP := net.ParseIP(strings.TrimSpace(st.ip))
+		if parsedIP == nil {
+			continue
+		}
+		for i := range parsed {
+			if parsed[i].ipNet != nil && parsed[i].ipNet.Contains(parsedIP) {
+				bytesByIdx[i] += st.bytes
+				flowsByIdx[i] += st.flows
+				activeSet[i][st.ip] = struct{}{}
+				grandTotalBytes += st.bytes
+			}
+		}
+	}
+
+	res := make([]model.SubnetSummaryItem, 0, len(parsed))
+	for i, pg := range parsed {
+		g := pg.group
+		item := model.SubnetSummaryItem{
+			GroupID:        g.GroupID,
+			GroupName:      g.GroupName,
+			CIDR:           g.CIDR,
+			Department:     g.Department,
+			Source:         g.Source,
+			Site:           g.Site,
+			Tenant:         g.Tenant,
+			Role:           g.Role,
+			Bytes:          bytesByIdx[i],
+			Flows:          flowsByIdx[i],
+			ActiveIPCount:  uint32(len(activeSet[i])),
+			FormattedBytes: formatBytes(bytesByIdx[i]),
+		}
+		if grandTotalBytes > 0 && bytesByIdx[i] > 0 {
+			item.Percentage = math.Round((float64(bytesByIdx[i])/float64(grandTotalBytes))*10000) / 100.0
+		}
+		res = append(res, item)
+	}
+	return res
+}
+
 func (r *ClickHouseRepo) GetSubnetsSummary(ctx context.Context) ([]model.SubnetSummaryItem, error) {
+	r.subnetCacheMu.Lock()
+	defer r.subnetCacheMu.Unlock()
+
+	if r.subnetCacheData != nil && time.Since(r.subnetCacheAt) < 30*time.Second {
+		cp := make([]model.SubnetSummaryItem, len(r.subnetCacheData))
+		copy(cp, r.subnetCacheData)
+		return cp, nil
+	}
+
 	groups, err := r.GetBusinessGroups(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if len(groups) == 0 {
+		return []model.SubnetSummaryItem{}, nil
+	}
 
 	startTime := time.Now().Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
+	// Fast single-pass per-IP rollup instead of CROSS JOIN x isIPAddressInRange (avoids 30s timeouts at 450+ subnets)
 	query := fmt.Sprintf(`
 		SELECT
-			g.group_id,
-			g.group_name,
-			g.cidr,
-			g.department,
-			sum(f.bytes) AS total_bytes,
-			sum(f.flows) AS total_flows,
-			uniqExact(multiIf(isIPAddressInRange(f.src_ip, g.safe_cidr), f.src_ip, f.dst_ip)) AS active_ips
-		FROM ntopng.flows_5m AS f
-		CROSS JOIN (
+			ip,
+			toUInt64(sum(b)) AS total_bytes,
+			toUInt64(sum(fl)) AS total_flows
+		FROM (
 			SELECT
-				group_id,
-				group_name,
-				cidr,
-				if(position(cidr, '/') > 0, cidr, concat(cidr, '/32')) AS safe_cidr,
-				department
-			FROM ntopng.business_groups FINAL
-		) AS g
-		WHERE f.time_bucket >= '%s' AND (isIPAddressInRange(f.src_ip, g.safe_cidr) OR isIPAddressInRange(f.dst_ip, g.safe_cidr))
-		GROUP BY g.group_id, g.group_name, g.cidr, g.department
+				arrayJoin([(src_ip, bytes, flows), (dst_ip, bytes, flows)]) AS pair,
+				pair.1 AS ip,
+				pair.2 AS b,
+				pair.3 AS fl
+			FROM ntopng.flows_5m
+			WHERE time_bucket >= '%s' AND position(src_ip, ':') = 0 AND position(dst_ip, ':') = 0
+		)
+		WHERE ip != ''
+		GROUP BY ip
+		SETTINGS max_threads = 8
 	`, startTime)
 
-	statsMap := make(map[uint32]struct {
-		bytes     uint64
-		flows     uint64
-		activeIPs uint32
-	})
-
-	var grandTotalBytes uint64 = 0
-	rows, err := r.conn.Query(ctx, query)
-	if err != nil {
-		log.Printf("[GetSubnetsSummary] query error: %v", err)
+	var ipStats []ipTrafficStat
+	rows, qErr := r.conn.Query(ctx, query)
+	if qErr != nil {
+		log.Printf("[GetSubnetsSummary] per-IP rollup query error: %v", qErr)
+		if r.subnetCacheData != nil {
+			cp := make([]model.SubnetSummaryItem, len(r.subnetCacheData))
+			copy(cp, r.subnetCacheData)
+			return cp, nil
+		}
 	} else {
 		defer rows.Close()
 		for rows.Next() {
-			var gid uint32
-			var gname, cidr, dept string
-			var b, fl, ips uint64
-			if err := rows.Scan(&gid, &gname, &cidr, &dept, &b, &fl, &ips); err == nil {
-				statsMap[gid] = struct {
-					bytes     uint64
-					flows     uint64
-					activeIPs uint32
-				}{bytes: b, flows: fl, activeIPs: uint32(ips)}
-				grandTotalBytes += b
+			var ip string
+			var b, fl uint64
+			if rows.Scan(&ip, &b, &fl) == nil {
+				ipStats = append(ipStats, ipTrafficStat{ip: ip, bytes: b, flows: fl})
 			}
 		}
 	}
 
-	res := make([]model.SubnetSummaryItem, 0, len(groups))
-	for _, g := range groups {
-		item := model.SubnetSummaryItem{
-			GroupID:    g.GroupID,
-			GroupName:  g.GroupName,
-			CIDR:       g.CIDR,
-			Department: g.Department,
-		}
-		if s, ok := statsMap[g.GroupID]; ok {
-			item.Bytes = s.bytes
-			item.Flows = s.flows
-			item.ActiveIPCount = s.activeIPs
-			item.FormattedBytes = formatBytes(s.bytes)
-			if grandTotalBytes > 0 {
-				item.Percentage = math.Round((float64(s.bytes)/float64(grandTotalBytes))*10000) / 100.0
-			}
-		} else {
-			item.FormattedBytes = "0 B"
-		}
-		res = append(res, item)
+	result := aggregateSubnetsByIPStats(groups, ipStats)
+	if qErr == nil {
+		r.subnetCacheData = result
+		r.subnetCacheAt = time.Now()
 	}
-
-	return res, nil
+	cp := make([]model.SubnetSummaryItem, len(result))
+	copy(cp, result)
+	return cp, nil
 }
 
 func (r *ClickHouseRepo) GetDeviceInterfaces(ctx context.Context, exporterIP string) ([]model.DeviceInterface, error) {
@@ -1729,9 +2113,9 @@ func (r *ClickHouseRepo) GetDeviceInterfaces(ctx context.Context, exporterIP str
 			ifNull(i.speed_mbps, 1000),
 			toString(ifNull(i.updated_at, now()))
 		FROM (
-			SELECT exporter_ip, in_snmp AS if_index FROM ntopng.flows_raw WHERE exporter_ip = ? AND in_snmp > 0
+			SELECT exporter_ip, in_snmp AS if_index FROM ntopng.flows_5m WHERE exporter_ip = ? AND time_bucket >= now() - INTERVAL 7 DAY AND in_snmp > 0
 			UNION DISTINCT
-			SELECT exporter_ip, out_snmp AS if_index FROM ntopng.flows_raw WHERE exporter_ip = ? AND out_snmp > 0
+			SELECT exporter_ip, out_snmp AS if_index FROM ntopng.flows_5m WHERE exporter_ip = ? AND time_bucket >= now() - INTERVAL 7 DAY AND out_snmp > 0
 			UNION DISTINCT
 			SELECT exporter_ip, if_index FROM ntopng.device_interfaces WHERE exporter_ip = ?
 		) AS t
@@ -1776,7 +2160,7 @@ func (r *ClickHouseRepo) SaveDeviceInterface(ctx context.Context, item model.Dev
 }
 
 func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.DeviceOverviewItem, error) {
-	devQuery := `SELECT exporter_ip, device_name, device_type, description, ifNull(location, ''), ifNull(admin, '') FROM ntopng.exporter_devices FINAL ORDER BY exporter_ip ASC`
+	devQuery := `SELECT exporter_ip, device_name, device_type, description, ifNull(location, ''), ifNull(admin, ''), ifNull(sampling_rate, 0) FROM ntopng.exporter_devices FINAL ORDER BY exporter_ip ASC`
 	rows, err := r.conn.Query(ctx, devQuery)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query exporter devices: %w", err)
@@ -1787,7 +2171,7 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 	devMap := make(map[string]*model.DeviceOverviewItem)
 	for rows.Next() {
 		var d model.DeviceOverviewItem
-		if err := rows.Scan(&d.ExporterIP, &d.DeviceName, &d.DeviceType, &d.Description, &d.Location, &d.Admin); err == nil {
+		if err := rows.Scan(&d.ExporterIP, &d.DeviceName, &d.DeviceType, &d.Description, &d.Location, &d.Admin, &d.SamplingRate); err == nil {
 			d.Status = "online"
 			d.Interfaces = []model.DeviceInterfaceStat{}
 			devices = append(devices, d)
@@ -1797,95 +2181,161 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 		devMap[devices[i].ExporterIP] = &devices[i]
 	}
 
-	flowQuery := `
-		SELECT 
-			exporter_ip, 
-			if_index, 
-			sum(bytes) AS total_bytes,
-			sumIf(bytes, dir = 1) AS rx_bytes,
-			sumIf(bytes, dir = 2) AS tx_bytes,
-			count() AS flows,
-			max(last_switched) AS last_seen,
-			toUnixTimestamp(now()) - toUnixTimestamp(max(last_switched)) AS last_seen_age_sec,
-			sumIf(effective_bytes, dir = 1) AS rx_bytes_5m,
-			sumIf(effective_bytes, dir = 2) AS tx_bytes_5m
-		FROM (
-			SELECT 
-				exporter_ip, 
-				in_snmp AS if_index, 
-				bytes, 
-				toUInt64(
-					if(last_switched >= now() - INTERVAL 5 MINUTE AND first_switched <= now(),
-					   bytes * least(toUnixTimestamp(least(last_switched, now())) - toUnixTimestamp(greatest(first_switched, toDateTime(now() - INTERVAL 5 MINUTE))), 300) / greatest(toUnixTimestamp(last_switched) - toUnixTimestamp(first_switched), 1),
-					   0
-					)
-				) AS effective_bytes,
-				first_switched, 
-				last_switched, 
-				1 AS dir 
-			FROM ntopng.flows_raw 
-			WHERE first_switched >= now() - INTERVAL 24 HOUR AND in_snmp > 0
-			UNION ALL
-			SELECT 
-				exporter_ip, 
-				out_snmp AS if_index, 
-				bytes, 
-				toUInt64(
-					if(last_switched >= now() - INTERVAL 5 MINUTE AND first_switched <= now(),
-					   bytes * least(toUnixTimestamp(least(last_switched, now())) - toUnixTimestamp(greatest(first_switched, toDateTime(now() - INTERVAL 5 MINUTE))), 300) / greatest(toUnixTimestamp(last_switched) - toUnixTimestamp(first_switched), 1),
-					   0
-					)
-				) AS effective_bytes,
-				first_switched, 
-				last_switched, 
-				2 AS dir 
-			FROM ntopng.flows_raw 
-			WHERE first_switched >= now() - INTERVAL 24 HOUR AND out_snmp > 0
-		)
-		GROUP BY exporter_ip, if_index
-	`
-	flowRows, err := r.conn.Query(ctx, flowQuery)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query flow interface aggregation: %w", err)
-	}
-	defer flowRows.Close()
-
 	type ifFlowStat struct {
-		totalBytes  uint64
-		rxBytes     uint64
-		txBytes     uint64
-		flows       uint64
-		lastSeen    time.Time
-		lastSeenSec int64
-		rxBytes5m   uint64
-		txBytes5m   uint64
+		totalBytes    uint64
+		rxBytes       uint64
+		txBytes       uint64
+		flows         uint64
+		lastSeen      time.Time
+		lastSeenSec   int64
+		hasRecentSeen bool
+		rxBytes5m     uint64
+		txBytes5m     uint64
 	}
 	flowStats := make(map[string]map[uint32]ifFlowStat)
-	for flowRows.Next() {
-		var expIP string
-		var ifIdx uint32
-		var tb, rb, xb, fl, rb5, xb5 uint64
-		var ls time.Time
-		var ageSec int64
-		if err := flowRows.Scan(&expIP, &ifIdx, &tb, &rb, &xb, &fl, &ls, &ageSec, &rb5, &xb5); err == nil {
-			if _, ok := flowStats[expIP]; !ok {
-				flowStats[expIP] = make(map[uint32]ifFlowStat)
+	var flowMu sync.Mutex
+	var aggWg sync.WaitGroup
+	var aggErr error
+
+	// 1) 24h device/interface volume rollup from flows_5m (single-scan arrayJoin avoids scanning 24h of flows_raw)
+	aggWg.Add(1)
+	go func() {
+		defer aggWg.Done()
+		rollupSQL := `
+			SELECT
+				exporter_ip,
+				t.1 AS if_index,
+				toUInt64(sum(bytes)) AS total_bytes,
+				toUInt64(sumIf(bytes, t.2 = 1)) AS rx_bytes,
+				toUInt64(sumIf(bytes, t.2 = 2)) AS tx_bytes,
+				toUInt64(sum(flows)) AS flows,
+				max(time_bucket) AS last_tb
+			FROM (
+				SELECT
+					exporter_ip,
+					arrayJoin(arrayFilter(x -> x.1 > 0, [(in_snmp, 1), (out_snmp, 2)])) AS t,
+					bytes,
+					flows,
+					time_bucket
+				FROM ntopng.flows_5m
+				WHERE time_bucket >= now() - INTERVAL 24 HOUR
+			)
+			GROUP BY exporter_ip, if_index
+			SETTINGS max_threads = 4
+		`
+		fRows, qErr := r.conn.Query(ctx, rollupSQL)
+		if qErr != nil {
+			flowMu.Lock()
+			if aggErr == nil {
+				aggErr = fmt.Errorf("failed to query 24h flows_5m overview: %w", qErr)
 			}
-			flowStats[expIP][ifIdx] = ifFlowStat{
-				totalBytes:  tb,
-				rxBytes:     rb,
-				txBytes:     xb,
-				flows:       fl,
-				lastSeen:    ls,
-				lastSeenSec: ageSec,
-				rxBytes5m:   rb5,
-				txBytes5m:   xb5,
+			flowMu.Unlock()
+			return
+		}
+		defer fRows.Close()
+		for fRows.Next() {
+			var expIP string
+			var ifIdx uint32
+			var tb, rb, xb, fl uint64
+			var lastTB time.Time
+			if fRows.Scan(&expIP, &ifIdx, &tb, &rb, &xb, &fl, &lastTB) == nil {
+				flowMu.Lock()
+				if _, ok := flowStats[expIP]; !ok {
+					flowStats[expIP] = make(map[uint32]ifFlowStat)
+				}
+				st := flowStats[expIP][ifIdx]
+				st.totalBytes = tb
+				st.rxBytes = rb
+				st.txBytes = xb
+				st.flows = fl
+				if !st.hasRecentSeen {
+					st.lastSeen = lastTB
+				}
+				flowStats[expIP][ifIdx] = st
+				flowMu.Unlock()
 			}
 		}
+	}()
+
+	// 2) Active 15m liveness & 5m overlap-weighted rate from tiny recent flows_raw window
+	aggWg.Add(1)
+	go func() {
+		defer aggWg.Done()
+		recentSQL := `
+			SELECT
+				exporter_ip,
+				t.1 AS if_index,
+				max(last_switched) AS last_seen,
+				toInt64(toUnixTimestamp(now()) - toUnixTimestamp(max(last_switched))) AS last_seen_age_sec,
+				toUInt64(sumIf(t.2, t.3 = 1)) AS rx_bytes_5m,
+				toUInt64(sumIf(t.2, t.3 = 2)) AS tx_bytes_5m
+			FROM (
+				SELECT
+					exporter_ip,
+					arrayJoin(arrayFilter(x -> x.1 > 0, [(in_snmp, eff_bytes, 1), (out_snmp, eff_bytes, 2)])) AS t,
+					last_switched
+				FROM (
+					SELECT
+						exporter_ip,
+						in_snmp,
+						out_snmp,
+						last_switched,
+						toUInt64(
+							if(last_switched >= now() - INTERVAL 5 MINUTE AND first_switched <= now(),
+							   bytes * least(greatest(toUnixTimestamp(least(last_switched, now())) - toUnixTimestamp(greatest(first_switched, toDateTime(now() - INTERVAL 5 MINUTE))), 1), 300) / greatest(toUnixTimestamp(last_switched) - toUnixTimestamp(first_switched), 1),
+							   0
+							)
+						) AS eff_bytes
+					FROM ntopng.flows_raw
+					WHERE first_switched >= now() - INTERVAL 2 HOUR
+						AND first_switched <= now() + INTERVAL 15 MINUTE
+						AND last_switched >= now() - INTERVAL 15 MINUTE
+						AND last_switched <= now() + INTERVAL 15 MINUTE
+				)
+			)
+			GROUP BY exporter_ip, if_index
+			SETTINGS max_threads = 4
+		`
+		rRows, qErr := r.conn.Query(ctx, recentSQL)
+		if qErr != nil {
+			flowMu.Lock()
+			if aggErr == nil {
+				aggErr = fmt.Errorf("failed to query recent flows_raw overview: %w", qErr)
+			}
+			flowMu.Unlock()
+			return
+		}
+		defer rRows.Close()
+		for rRows.Next() {
+			var expIP string
+			var ifIdx uint32
+			var ls time.Time
+			var ageSec int64
+			var rb5, xb5 uint64
+			if rRows.Scan(&expIP, &ifIdx, &ls, &ageSec, &rb5, &xb5) == nil {
+				flowMu.Lock()
+				if _, ok := flowStats[expIP]; !ok {
+					flowStats[expIP] = make(map[uint32]ifFlowStat)
+				}
+				st := flowStats[expIP][ifIdx]
+				st.lastSeen = ls
+				st.lastSeenSec = ageSec
+				st.hasRecentSeen = true
+				st.rxBytes5m = rb5
+				st.txBytes5m = xb5
+				flowStats[expIP][ifIdx] = st
+				flowMu.Unlock()
+			}
+		}
+	}()
+
+	aggWg.Wait()
+	if aggErr != nil {
+		return nil, aggErr
 	}
 
 	ifQuery := `
-		SELECT exporter_ip, if_index, if_name, display_name, speed_mbps 
+		SELECT exporter_ip, if_index, if_name, ifNull(if_descr, ''), ifNull(if_alias, ''), display_name, speed_mbps 
 		FROM ntopng.device_interfaces FINAL 
 		ORDER BY if_index ASC
 	`
@@ -1895,15 +2345,26 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 		for ifRows.Next() {
 			var expIP string
 			var ifIdx, spd uint32
-			var ifName, dispName string
-			if err := ifRows.Scan(&expIP, &ifIdx, &ifName, &dispName, &spd); err == nil {
+			var ifName, ifDescr, ifAlias, dispName string
+			if err := ifRows.Scan(&expIP, &ifIdx, &ifName, &ifDescr, &ifAlias, &dispName, &spd); err == nil {
 				dev, exists := devMap[expIP]
 				if !exists {
 					continue
 				}
+				if dispName == "" {
+					if ifAlias != "" && ifName != "" && ifAlias != ifName {
+						dispName = fmt.Sprintf("%s (%s)", ifName, ifAlias)
+					} else if ifName != "" {
+						dispName = ifName
+					} else {
+						dispName = ifDescr
+					}
+				}
 				stat := model.DeviceInterfaceStat{
 					IfIndex:     ifIdx,
 					IfName:      ifName,
+					IfDescr:     ifDescr,
+					IfAlias:     ifAlias,
 					DisplayName: dispName,
 					SpeedMbps:   spd,
 				}
@@ -1912,10 +2373,13 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 						stat.TotalBytes = fs.totalBytes
 						stat.FormattedBytes = formatBytes(fs.totalBytes)
 						stat.FlowCount = fs.flows
-						stat.LastSeen = fs.lastSeen.Format("2006-01-02 15:04:05")
-
 						// Active sampling requires receiving NetFlow packets within the last 15 minutes
-						isRecent := fs.lastSeenSec >= -60 && fs.lastSeenSec <= 900
+						isRecent := fs.hasRecentSeen && fs.lastSeenSec >= -60 && fs.lastSeenSec <= 900
+						if !fs.lastSeen.IsZero() {
+							stat.LastSeen = fs.lastSeen.Format("2006-01-02 15:04:05")
+						} else {
+							stat.LastSeen = ""
+						}
 						if isRecent {
 							stat.HasFlow = true
 							if fs.rxBytes5m > 0 {
@@ -1943,7 +2407,11 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 			continue
 		}
 		for ifIdx, fs := range fMap {
-			isRecent := fs.lastSeenSec >= -60 && fs.lastSeenSec <= 900
+			isRecent := fs.hasRecentSeen && fs.lastSeenSec >= -60 && fs.lastSeenSec <= 900
+			lastSeenStr := ""
+			if !fs.lastSeen.IsZero() {
+				lastSeenStr = fs.lastSeen.Format("2006-01-02 15:04:05")
+			}
 			stat := model.DeviceInterfaceStat{
 				IfIndex:        ifIdx,
 				IfName:         fmt.Sprintf("Port #%d", ifIdx),
@@ -1952,7 +2420,7 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 				TotalBytes:     fs.totalBytes,
 				FormattedBytes: formatBytes(fs.totalBytes),
 				FlowCount:      fs.flows,
-				LastSeen:       fs.lastSeen.Format("2006-01-02 15:04:05"),
+				LastSeen:       lastSeenStr,
 			}
 			if isRecent {
 				if fs.rxBytes5m > 0 {
@@ -1990,7 +2458,99 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 	return devices, nil
 }
 
+func buildAppFilterCondition(appQuery string, apps []model.AppMappingItem) string {
+	q := strings.ToLower(strings.TrimSpace(appQuery))
+	if q == "" {
+		return ""
+	}
+	if q == "icmp" {
+		return "proto = 1"
+	}
+
+	var terms []string
+	seen := make(map[string]bool)
+	addPair := func(proto uint8, port uint16) {
+		key := fmt.Sprintf("%d-%d", proto, port)
+		if seen[key] || port == 0 {
+			return
+		}
+		seen[key] = true
+		terms = append(terms, fmt.Sprintf("(proto = %d AND (dst_port = %d OR src_port = %d))", proto, port, port))
+	}
+
+	for _, item := range apps {
+		an := strings.ToLower(strings.TrimSpace(item.AppName))
+		cat := strings.ToLower(strings.TrimSpace(item.Category))
+		matched := an == q || cat == q || strings.Contains(an, q)
+		if !matched {
+			switch q {
+			case "web":
+				matched = strings.Contains(cat, "web") || an == "http" || an == "https" || an == "http-alt" || an == "https-alt"
+			case "mysql", "database":
+				matched = strings.Contains(cat, "database") || strings.Contains(an, "sql") || an == "oracle" || an == "redis"
+			}
+		}
+		if matched {
+			addPair(item.Proto, item.Port)
+		}
+	}
+
+	if len(terms) == 0 {
+		switch q {
+		case "web", "http", "https":
+			return "(dst_port IN (80, 443, 8080, 8443) OR src_port IN (80, 443, 8080, 8443))"
+		case "dns":
+			return "(dst_port = 53 OR src_port = 53)"
+		case "ssh":
+			return "(dst_port = 22 OR src_port = 22)"
+		case "rdp":
+			return "(dst_port = 3389 OR src_port = 3389)"
+		case "mysql", "database":
+			return "(dst_port IN (3306, 5432, 1521, 1433) OR src_port IN (3306, 5432, 1521, 1433))"
+		case "smb":
+			return "(dst_port = 445 OR src_port = 445)"
+		}
+		return ""
+	}
+	return "(" + strings.Join(terms, " OR ") + ")"
+}
+
+func buildSessionOrderClause(sortBy, sortOrder string) string {
+	dir := "DESC"
+	if strings.EqualFold(strings.TrimSpace(sortOrder), "asc") {
+		dir = "ASC"
+	}
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case "pkts", "packets":
+		return "pkts " + dir
+	case "duration", "duration_sec":
+		return "(toUnixTimestamp(last_switched) - toUnixTimestamp(first_switched)) " + dir
+	case "first_switched":
+		return "first_switched " + dir
+	case "last_switched":
+		return "last_switched " + dir
+	case "src_ip":
+		return "src_ip " + dir
+	case "dst_ip":
+		return "dst_ip " + dir
+	default:
+		return "bytes " + dir
+	}
+}
+
 func (r *ClickHouseRepo) QueryInterfaceSessions(ctx context.Context, req model.SessionRequest) (*model.SessionResponse, error) {
+	return r.querySessionsInternal(ctx, req, 200, true)
+}
+
+func (r *ClickHouseRepo) QueryInterfaceSessionsForExport(ctx context.Context, req model.SessionRequest) (*model.SessionResponse, error) {
+	if req.Limit <= 0 || req.Limit > 20000 {
+		req.Limit = 20000
+	}
+	req.Offset = 0
+	return r.querySessionsInternal(ctx, req, 20000, false)
+}
+
+func (r *ClickHouseRepo) querySessionsInternal(ctx context.Context, req model.SessionRequest, maxLimit int, countTotal bool) (*model.SessionResponse, error) {
 	startTime, endTime, duration := model.ParseTimeSpan(req.StartTime, req.EndTime)
 	startStr := startTime.Format("2006-01-02 15:04:05")
 	endStr := endTime.Format("2006-01-02 15:04:05")
@@ -2044,35 +2604,36 @@ func (r *ClickHouseRepo) QueryInterfaceSessions(ctx context.Context, req model.S
 		}
 	}
 
-	if req.App != "" {
-		app := strings.ToLower(req.App)
-		switch app {
-		case "web", "http", "https":
-			conds = append(conds, "(dst_port IN (80, 443, 8080, 8443) OR src_port IN (80, 443, 8080, 8443))")
-		case "dns":
-			conds = append(conds, "(dst_port = 53 OR src_port = 53)")
-		case "ssh":
-			conds = append(conds, "(dst_port = 22 OR src_port = 22)")
-		case "rdp":
-			conds = append(conds, "(dst_port = 3389 OR src_port = 3389)")
-		case "mysql", "database":
-			conds = append(conds, "(dst_port IN (3306, 5432, 1521, 1433) OR src_port IN (3306, 5432, 1521, 1433))")
-		case "smb":
-			conds = append(conds, "(dst_port = 445 OR src_port = 445)")
+	appList, _ := r.GetAppMappings(ctx)
+	appMap := make(map[string]string, len(appList))
+	for _, a := range appList {
+		appMap[fmt.Sprintf("%d-%d", a.Proto, a.Port)] = a.AppName
+	}
+
+	if strings.TrimSpace(req.App) != "" {
+		if appPred := buildAppFilterCondition(req.App, appList); appPred != "" {
+			conds = append(conds, appPred)
 		}
+	}
+	if sc := BuildScopeSQLPredicate(UserScopeFromContext(ctx), ""); sc != "" {
+		conds = append(conds, sc)
 	}
 
 	whereClause := strings.Join(conds, " AND ")
 
 	limit := req.Limit
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 || limit > maxLimit {
 		limit = 50
+		if maxLimit < 50 {
+			limit = maxLimit
+		}
 	}
 	offset := req.Offset
 	if offset < 0 {
 		offset = 0
 	}
 
+	orderClause := buildSessionOrderClause(req.SortBy, req.SortOrder)
 	sql := fmt.Sprintf(`
 		SELECT 
 			first_switched, last_switched,
@@ -2081,103 +2642,151 @@ func (r *ClickHouseRepo) QueryInterfaceSessions(ctx context.Context, req model.S
 			bytes, pkts, exporter_ip
 		FROM ntopng.flows_raw
 		WHERE %s
-		ORDER BY bytes DESC
+		ORDER BY %s
 		LIMIT %d OFFSET %d
 		SETTINGS max_threads = 8
-	`, whereClause, limit, offset)
+	`, whereClause, orderClause, limit, offset)
 
 	startQ := time.Now()
-	rows, err := r.conn.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, fmt.Errorf("session query error: %w", err)
-	}
-	defer rows.Close()
+	var (
+		wg         sync.WaitGroup
+		items      []model.SessionItem
+		totalCount uint64
+		queryErr   error
+	)
 
 	ifNames := make(map[string]map[uint32]string)
-	ifRows, ifErr := r.conn.Query(ctx, "SELECT exporter_ip, if_index, display_name FROM ntopng.device_interfaces FINAL")
+	ifRows, ifErr := r.conn.Query(ctx, "SELECT exporter_ip, if_index, if(display_name != '', display_name, if_name) FROM ntopng.device_interfaces FINAL")
 	if ifErr == nil {
-		defer ifRows.Close()
 		for ifRows.Next() {
 			var eip, dname string
 			var idx uint32
-			if err := ifRows.Scan(&eip, &idx, &dname); err == nil {
+			if ifRows.Scan(&eip, &idx, &dname) == nil {
 				if _, ok := ifNames[eip]; !ok {
 					ifNames[eip] = make(map[uint32]string)
 				}
 				ifNames[eip][idx] = dname
 			}
 		}
+		ifRows.Close()
 	}
 
-	var items []model.SessionItem
-	for rows.Next() {
-		var item model.SessionItem
-		var fs, ls time.Time
-		var p uint8
-		if err := rows.Scan(&fs, &ls, &item.SrcIP, &item.DstIP, &item.SrcPort, &item.DstPort, &p, &item.InIf, &item.OutIf, &item.Bytes, &item.Packets, &item.ExporterIP); err != nil {
-			continue
+	if countTotal {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			countSQL := fmt.Sprintf("SELECT count() FROM ntopng.flows_raw WHERE %s SETTINGS max_threads = 4", whereClause)
+			_ = r.conn.QueryRow(ctx, countSQL, args...).Scan(&totalCount)
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rows, err := r.conn.Query(ctx, sql, args...)
+		if err != nil {
+			queryErr = fmt.Errorf("session query error: %w", err)
+			return
 		}
-		item.FirstSwitched = fs.Format("2006-01-02 15:04:05")
-		item.LastSwitched = ls.Format("2006-01-02 15:04:05")
-		item.FormattedBytes = formatBytes(item.Bytes)
+		defer rows.Close()
+		for rows.Next() {
+			var item model.SessionItem
+			var fs, ls time.Time
+			var p uint8
+			if err := rows.Scan(&fs, &ls, &item.SrcIP, &item.DstIP, &item.SrcPort, &item.DstPort, &p, &item.InIf, &item.OutIf, &item.Bytes, &item.Packets, &item.ExporterIP); err != nil {
+				continue
+			}
+			item.FirstSwitched = fs.Format("2006-01-02 15:04:05")
+			item.LastSwitched = ls.Format("2006-01-02 15:04:05")
+			item.FormattedBytes = formatBytes(item.Bytes)
 
-		durSec := uint32(ls.Sub(fs).Seconds())
-		if durSec == 0 {
-			durSec = 1
-		}
-		item.DurationSec = durSec
-		item.Bps = float64(item.Bytes*8) / float64(durSec)
-		item.FormattedRate = formatBps(item.Bps)
+			durSec := uint32(ls.Sub(fs).Seconds())
+			if durSec == 0 {
+				durSec = 1
+			}
+			item.DurationSec = durSec
+			item.Bps = float64(item.Bytes*8) / float64(durSec)
+			item.FormattedRate = formatBps(item.Bps)
 
-		switch p {
-		case 6:
-			item.Proto = "TCP"
-		case 17:
-			item.Proto = "UDP"
-		case 1:
-			item.Proto = "ICMP"
-		default:
-			item.Proto = fmt.Sprintf("IP-%d", p)
-		}
+			switch p {
+			case 6:
+				item.Proto = "TCP"
+			case 17:
+				item.Proto = "UDP"
+			case 1:
+				item.Proto = "ICMP"
+			default:
+				item.Proto = fmt.Sprintf("IP-%d", p)
+			}
 
-		item.AppName = resolveAppName(p, item.SrcPort, item.DstPort)
+			item.AppName = resolveAppNameWithMap(p, item.SrcPort, item.DstPort, appMap)
 
-		if req.IfIndex > 0 {
-			if item.InIf == req.IfIndex {
-				item.Direction = "inbound"
-			} else if item.OutIf == req.IfIndex {
-				item.Direction = "outbound"
+			if req.IfIndex > 0 {
+				if item.InIf == req.IfIndex {
+					item.Direction = "inbound"
+				} else if item.OutIf == req.IfIndex {
+					item.Direction = "outbound"
+				} else {
+					item.Direction = "transit"
+				}
 			} else {
-				item.Direction = "transit"
+				item.Direction = "flow"
 			}
-		} else {
-			item.Direction = "flow"
-		}
 
-		if m, ok := ifNames[item.ExporterIP]; ok {
-			if name, ok2 := m[item.InIf]; ok2 {
-				item.InIfName = name
-			} else if item.InIf > 0 {
-				item.InIfName = fmt.Sprintf("Port #%d", item.InIf)
+			if m, ok := ifNames[item.ExporterIP]; ok {
+				if name, ok2 := m[item.InIf]; ok2 {
+					item.InIfName = name
+				} else if item.InIf > 0 {
+					item.InIfName = fmt.Sprintf("Port #%d", item.InIf)
+				}
+				if name, ok2 := m[item.OutIf]; ok2 {
+					item.OutIfName = name
+				} else if item.OutIf > 0 {
+					item.OutIfName = fmt.Sprintf("Port #%d", item.OutIf)
+				}
 			}
-			if name, ok2 := m[item.OutIf]; ok2 {
-				item.OutIfName = name
-			} else if item.OutIf > 0 {
-				item.OutIfName = fmt.Sprintf("Port #%d", item.OutIf)
-			}
-		}
 
-		items = append(items, item)
+			items = append(items, item)
+		}
+	}()
+
+	wg.Wait()
+	if queryErr != nil {
+		return nil, queryErr
+	}
+	if !countTotal || totalCount < uint64(len(items)) {
+		totalCount = uint64(len(items))
 	}
 
 	queryDurMs := float64(time.Since(startQ).Microseconds()) / 1000.0
 	return &model.SessionResponse{
-		TotalCount:  uint64(len(items)),
+		TotalCount:  totalCount,
+		Limit:       limit,
+		Offset:      offset,
 		Items:       items,
 		QueryTimeMs: queryDurMs,
 		TimeClipped: isClipped,
 		Notice:      notice,
 	}, nil
+}
+
+func resolveAppNameWithMap(proto uint8, srcPort, dstPort uint16, appMap map[string]string) string {
+	port := dstPort
+	if srcPort > 0 && srcPort < dstPort && (srcPort <= 1024 || dstPort >= 32768) {
+		port = srcPort
+	}
+	if len(appMap) > 0 {
+		if nm, ok := appMap[fmt.Sprintf("%d-%d", proto, port)]; ok && nm != "" {
+			return nm
+		}
+		if nm, ok := appMap[fmt.Sprintf("%d-%d", proto, dstPort)]; ok && nm != "" {
+			return nm
+		}
+		if nm, ok := appMap[fmt.Sprintf("%d-%d", proto, srcPort)]; ok && nm != "" {
+			return nm
+		}
+	}
+	return resolveAppName(proto, srcPort, dstPort)
 }
 
 func resolveAppName(proto uint8, srcPort, dstPort uint16) string {
@@ -2237,7 +2846,7 @@ func (r *ClickHouseRepo) InspectDatabase(ctx context.Context) (totalFlows uint64
 		return 0, time.Time{}, time.Since(start).Milliseconds(), fmt.Errorf("clickhouse ping 失败: %w", err)
 	}
 
-	query := `SELECT count(), max(last_switched) FROM ntopng.flows_raw`
+	query := `SELECT count(), maxIf(last_switched, last_switched <= now() + INTERVAL 15 MINUTE) FROM ntopng.flows_raw`
 	row := r.conn.QueryRow(ctx, query)
 	var maxTime *time.Time
 	if scanErr := row.Scan(&totalFlows, &maxTime); scanErr != nil {
@@ -2248,6 +2857,34 @@ func (r *ClickHouseRepo) InspectDatabase(ctx context.Context) (totalFlows uint64
 	}
 	latencyMs = time.Since(start).Milliseconds()
 	return totalFlows, latestFlowTime, latencyMs, nil
+}
+
+// InsertFlowBatch writes a batch of ingested flow rows to ntopng.flows_raw via native ClickHouse columnar batching.
+func (r *ClickHouseRepo) InsertFlowBatch(ctx context.Context, rows []ingest.FlowRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	batch, err := r.conn.PrepareBatch(ctx, `
+		INSERT INTO ntopng.flows_raw (
+			first_switched, last_switched, src_ip, dst_ip, src_port, dst_port,
+			proto, tcp_flags, tos, in_snmp, out_snmp, bytes, pkts, exporter_ip
+		)`)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		row := &rows[i]
+		fs, ls := row.ParsedTimestamps()
+		if err := batch.Append(
+			fs, ls,
+			row.SrcIP, row.DstIP, row.SrcPort, row.DstPort,
+			row.Proto, row.TCPFlags, row.TOS, row.InSNMP, row.OutSNMP,
+			row.Bytes, row.Pkts, row.ExporterIP,
+		); err != nil {
+			return err
+		}
+	}
+	return batch.Send()
 }
 
 

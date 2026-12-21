@@ -13,7 +13,7 @@ WorkingDirectory=/opt/flow-backend
 # 若前置 Nginx 443 HTTPS 反向代理，可解开下面两行收敛为仅本机回环监听并限制跨域源：
 # Environment="LISTEN_HOST=127.0.0.1"
 # Environment="CORS_ALLOWED_ORIGINS=https://netflow.example.com"
-ExecStart=/opt/flow-backend/bin/flow-server -port 8080 -ch-addr 127.0.0.1:9000
+ExecStart=/opt/flow-backend/bin/flow-server -port 8080 -ch-addr 127.0.0.1:9000 -kafka-brokers 127.0.0.1:9092 -kafka-topic netflow-raw
 Restart=always
 RestartSec=5
 LimitNOFILE=65535

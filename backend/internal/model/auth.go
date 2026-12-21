@@ -4,13 +4,15 @@ import "time"
 
 // SystemUser represents a user account
 type SystemUser struct {
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"-"`
-	DisplayName  string    `json:"display_name"`
-	Role         string    `json:"role"`      // 'admin', 'viewer'
-	AuthType     string    `json:"auth_type"` // 'local', 'ldap'
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	Username         string    `json:"username"`
+	PasswordHash     string    `json:"-"`
+	DisplayName      string    `json:"display_name"`
+	Role             string    `json:"role"`      // 'admin', 'viewer'
+	AuthType         string    `json:"auth_type"` // 'local', 'ldap'
+	AllowedExporters []string  `json:"allowed_exporters,omitempty"`
+	AllowedSubnets   []string  `json:"allowed_subnets,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // LoginReq represents login request payload

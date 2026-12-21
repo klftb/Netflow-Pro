@@ -14,35 +14,42 @@ type TrendRequest struct {
 	IfIndex     uint32 `json:"if_index"`     // Specific interface filter
 	Direction   string `json:"direction"`    // "inbound", "outbound", "all"
 	StepSeconds int    `json:"step_seconds"` // Aggregation step in seconds
+	Compare     string `json:"compare"`      // "", "yesterday", "last_week"
 }
 
 // TrendPoint represents a single data point in bandwidth time series
 type TrendPoint struct {
-	Timestamp string  `json:"timestamp"`
-	TxBps     float64 `json:"tx_bps"`    // Outbound Bandwidth bits per sec
-	RxBps     float64 `json:"rx_bps"`    // Inbound Bandwidth bits per sec
-	TotalBps  float64 `json:"total_bps"` // Combined Bandwidth bits per sec
-	Pps       float64 `json:"pps"`       // Packets per sec
-	Flows     uint64  `json:"flows"`     // Flow count in this bucket
+	Timestamp       string  `json:"timestamp"`
+	TxBps           float64 `json:"tx_bps"`                      // Outbound Bandwidth bits per sec
+	RxBps           float64 `json:"rx_bps"`                      // Inbound Bandwidth bits per sec
+	TotalBps        float64 `json:"total_bps"`                   // Combined Bandwidth bits per sec
+	Pps             float64 `json:"pps"`                         // Packets per sec
+	Flows           uint64  `json:"flows"`                       // Flow count in this bucket
+	CompareTxBps    float64 `json:"compare_tx_bps,omitempty"`    // Baseline Tx bps
+	CompareRxBps    float64 `json:"compare_rx_bps,omitempty"`    // Baseline Rx bps
+	CompareTotalBps float64 `json:"compare_total_bps,omitempty"` // Baseline Total bps
 }
 
 // TrendResponse returns trend time series along with summary stats & P95
 type TrendResponse struct {
-	DataSource  string       `json:"data_source"` // "flows_raw" or "flows_5m"
-	Points      []TrendPoint `json:"points"`
-	TotalBytes  uint64       `json:"total_bytes"`
-	TotalFlows  uint64       `json:"total_flows"`
-	P95Bps      float64      `json:"p95_bps"`      // 95th Percentile Bandwidth
-	MaxBps      float64      `json:"max_bps"`      // Peak Bandwidth
-	AvgBps      float64      `json:"avg_bps"`      // Average Bandwidth
-	QueryTimeMs float64      `json:"query_time_ms"`
+	DataSource        string       `json:"data_source"` // "flows_raw" or "flows_5m"
+	Points            []TrendPoint `json:"points"`
+	TotalBytes        uint64       `json:"total_bytes"`
+	TotalFlows        uint64       `json:"total_flows"`
+	P95Bps            float64      `json:"p95_bps"`      // 95th Percentile Bandwidth
+	MaxBps            float64      `json:"max_bps"`      // Peak Bandwidth
+	AvgBps            float64      `json:"avg_bps"`      // Average Bandwidth
+	CompareLabel      string       `json:"compare_label,omitempty"`
+	CompareTotalBytes uint64       `json:"compare_total_bytes,omitempty"`
+	QueryTimeMs       float64      `json:"query_time_ms"`
 }
 
 // TopNRequest queries top talkers by various dimensions
 type TopNRequest struct {
 	StartTime  string `json:"start_time"`
 	EndTime    string `json:"end_time"`
-	Dimension  string `json:"dimension"` // "ip", "port", "app", "business_group"
+	Dimension  string `json:"dimension"` // "ip", "src_ip", "dst_ip", "session_pair", "port", "app", "business_group", "interface"
+	IPMode     string `json:"ip_mode"`   // Optional sub-mode when Dimension=="ip": "src", "dst", "pair"
 	Direction  string `json:"direction"` // "inbound", "outbound", "all"
 	SrcIP      string `json:"src_ip"`
 	DstIP      string `json:"dst_ip"`
@@ -114,17 +121,17 @@ func ParseTimeSpan(startStr, endStr string) (time.Time, time.Time, time.Duration
 	endTime := now
 
 	if startStr != "" {
-		if t, err := time.Parse("2006-01-02 15:04:05", startStr); err == nil {
+		if t, err := time.ParseInLocation("2006-01-02 15:04:05", startStr, time.Local); err == nil {
 			startTime = t
 		} else if t, err := time.Parse(time.RFC3339, startStr); err == nil {
-			startTime = t
+			startTime = t.In(time.Local)
 		}
 	}
 	if endStr != "" {
-		if t, err := time.Parse("2006-01-02 15:04:05", endStr); err == nil {
+		if t, err := time.ParseInLocation("2006-01-02 15:04:05", endStr, time.Local); err == nil {
 			endTime = t
 		} else if t, err := time.Parse(time.RFC3339, endStr); err == nil {
-			endTime = t
+			endTime = t.In(time.Local)
 		}
 	}
 	return startTime, endTime, endTime.Sub(startTime)
@@ -138,6 +145,9 @@ type BusinessGroup struct {
 	CIDR       string `json:"cidr"`
 	Department string `json:"department"`
 	Source     string `json:"source"` // 'Netbox' or 'Local'
+	Site       string `json:"site,omitempty"`
+	Tenant     string `json:"tenant,omitempty"`
+	Role       string `json:"role,omitempty"`
 }
 
 type AppMappingItem struct {
@@ -156,6 +166,7 @@ type ExporterDevice struct {
 	Admin         string `json:"admin"`
 	SNMPCommunity string `json:"snmp_community"`
 	SNMPVersion   string `json:"snmp_version"`
+	SamplingRate  uint32 `json:"sampling_rate"`
 }
 
 type SubnetSummaryItem struct {
@@ -164,6 +175,9 @@ type SubnetSummaryItem struct {
 	CIDR           string  `json:"cidr"`
 	Department     string  `json:"department"`
 	Source         string  `json:"source"` // 'Netbox' or 'Local'
+	Site           string  `json:"site,omitempty"`
+	Tenant         string  `json:"tenant,omitempty"`
+	Role           string  `json:"role,omitempty"`
 	Bytes          uint64  `json:"bytes"`
 	FormattedBytes string  `json:"formatted_bytes"`
 	Flows          uint64  `json:"flows"`
@@ -247,6 +261,8 @@ type SessionRequest struct {
 	Proto      string `json:"proto"`
 	Limit      int    `json:"limit"`
 	Offset     int    `json:"offset"`
+	SortBy     string `json:"sort_by"`    // bytes, pkts, duration, first_switched, last_switched, src_ip, dst_ip
+	SortOrder  string `json:"sort_order"` // asc, desc
 }
 
 // SessionItem represents a detailed communication flow session
@@ -293,6 +309,8 @@ type ApiSettings struct {
 // SessionResponse returns paginated session items
 type SessionResponse struct {
 	TotalCount  uint64        `json:"total_count"`
+	Limit       int           `json:"limit,omitempty"`
+	Offset      int           `json:"offset,omitempty"`
 	Items       []SessionItem `json:"items"`
 	QueryTimeMs float64       `json:"query_time_ms"`
 	TimeClipped bool          `json:"time_clipped,omitempty"`
@@ -303,6 +321,8 @@ type SessionResponse struct {
 type DeviceInterfaceStat struct {
 	IfIndex        uint32  `json:"if_index"`
 	IfName         string  `json:"if_name"`
+	IfDescr        string  `json:"if_descr,omitempty"`
+	IfAlias        string  `json:"if_alias,omitempty"`
 	DisplayName    string  `json:"display_name"`
 	SpeedMbps      uint32  `json:"speed_mbps"`
 	HasFlow        bool    `json:"has_flow"`
@@ -324,6 +344,7 @@ type DeviceOverviewItem struct {
 	Location        string                `json:"location"`
 	Admin           string                `json:"admin"`
 	Description     string                `json:"description"`
+	SamplingRate    uint32                `json:"sampling_rate"`
 	Status          string                `json:"status"` // "online", "sampling"
 	TotalRxBps      float64               `json:"total_rx_bps"`
 	TotalTxBps      float64               `json:"total_tx_bps"`
@@ -336,12 +357,14 @@ type DeviceOverviewItem struct {
 
 // UserConfigItem represents an exported/imported user account record
 type UserConfigItem struct {
-	Username     string `json:"username"`
-	DisplayName  string `json:"display_name"`
-	Role         string `json:"role"`
-	AuthType     string `json:"auth_type"`
-	PasswordHash string `json:"password_hash,omitempty"`
-	Password     string `json:"password,omitempty"` // Optional plaintext password on import
+	Username         string   `json:"username"`
+	DisplayName      string   `json:"display_name"`
+	Role             string   `json:"role"`
+	AuthType         string   `json:"auth_type"`
+	AllowedExporters []string `json:"allowed_exporters,omitempty"`
+	AllowedSubnets   []string `json:"allowed_subnets,omitempty"`
+	PasswordHash     string   `json:"password_hash,omitempty"`
+	Password         string   `json:"password,omitempty"` // Optional plaintext password on import
 }
 
 // AccountsConfigSection holds local user accounts and LDAP/AD settings
@@ -367,6 +390,8 @@ type SnmpApiConfigSection struct {
 	Exporters         []ExporterDevice  `json:"exporters"`
 	Interfaces        []DeviceInterface `json:"interfaces"`
 	AppMappings       []AppMappingItem  `json:"app_mappings"`
+	AlertRules        []AlertRule       `json:"alert_rules,omitempty"`
+	NotifySettings    *NotifySettings   `json:"notify_settings,omitempty"`
 }
 
 // IpamConfigSection holds subnet business groups and 32-bit IP host definitions

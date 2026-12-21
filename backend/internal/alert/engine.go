@@ -5,51 +5,155 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"os"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"flow-analytics-backend/internal/model"
+	"flow-analytics-backend/internal/repository"
 )
-
-type AlertSeverity string
 
 const (
-	SeverityCritical AlertSeverity = "CRITICAL"
-	SeverityHigh     AlertSeverity = "HIGH"
-	SeverityMedium   AlertSeverity = "MEDIUM"
-	SeverityLow      AlertSeverity = "LOW"
+	SeverityCritical = "CRITICAL"
+	SeverityHigh     = "HIGH"
+	SeverityMedium   = "MEDIUM"
+	SeverityLow      = "LOW"
 )
 
-type AlertEvent struct {
-	ID          string        `json:"id"`
-	Type        string        `json:"type"` // "FLOW_SILENCE", "PORT_SCAN", "BANDWIDTH_THRESHOLD"
-	Severity    AlertSeverity `json:"severity"`
-	Title       string        `json:"title"`
-	Description string        `json:"description"`
-	Source      string        `json:"source"`
-	Timestamp   string        `json:"timestamp"`
-	Metrics     interface{}   `json:"metrics,omitempty"`
-}
-
+// Engine orchestrates practical NetFlow/sFlow anomaly detection, state tracking,
+// Top-N internal IP attribution on line alerts, ClickHouse persistence, and Webhook push.
 type Engine struct {
-	conn              driver.Conn
-	alerts            []AlertEvent
+	repo       *repository.ClickHouseRepo
+	resolver   *repository.IPResolver
+	outputFile string
+	running    bool
+
 	mu                sync.RWMutex
-	outputFile        string
-	running           bool
 	portScanThreshold uint64
 	silenceMinutes    int
+	notifyCfg         model.NotifySettings
+	rules             []model.AlertRule
+	eventsByKey       map[string]*model.AlertEvent
+	streakCounters    map[string]int
+	lastNotified      map[string]time.Time
+
+	baselineMu    sync.RWMutex
+	baselineCache map[string]float64
+	baselineAt    time.Time
 }
 
-func NewEngine(conn driver.Conn, outputFile string) *Engine {
-	return &Engine{
-		conn:              conn,
-		alerts:            make([]AlertEvent, 0),
+func NewEngine(repo *repository.ClickHouseRepo, resolver *repository.IPResolver, outputFile string) *Engine {
+	e := &Engine{
+		repo:              repo,
+		resolver:          resolver,
 		outputFile:        outputFile,
 		running:           true,
 		portScanThreshold: 100,
 		silenceMinutes:    5,
+		eventsByKey:       make(map[string]*model.AlertEvent),
+		streakCounters:    make(map[string]int),
+		lastNotified:      make(map[string]time.Time),
+		baselineCache:     make(map[string]float64),
+	}
+	return e
+}
+
+func (e *Engine) SetResolver(resolver *repository.IPResolver) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.resolver = resolver
+}
+
+func (e *Engine) getResolver() *repository.IPResolver {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.resolver
+}
+
+func (e *Engine) Start() {
+	e.ReloadFromDB(context.Background())
+
+	e.mu.RLock()
+	log.Printf("[*] NBA Alert Engine started (Rules: %d, Active/History: %d, NotifyEnabled: %v, PortScanThreshold: %d, SilenceMinutes: %d)",
+		len(e.rules), len(e.eventsByKey), e.notifyCfg.Enabled, e.portScanThreshold, e.silenceMinutes)
+	e.mu.RUnlock()
+
+	go e.runEvaluationLoop()
+}
+
+func (e *Engine) Stop() {
+	e.running = false
+}
+
+// ReloadFromDB loads rules, notification settings, and persisted events from ClickHouse
+func (e *Engine) ReloadFromDB(ctx context.Context) {
+	if e.repo == nil {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	sysCfg, _ := e.repo.GetSystemConfigs(qCtx)
+	rules, rErr := e.repo.GetAlertRules(qCtx)
+	events, eErr := e.repo.GetAlertEvents(qCtx, 200)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if v, err := strconv.ParseUint(sysCfg["port_scan_threshold"], 10, 64); err == nil && v > 0 {
+		e.portScanThreshold = v
+	}
+	if v, err := strconv.Atoi(sysCfg["silence_minutes"]); err == nil && v > 0 {
+		e.silenceMinutes = v
+	}
+	smtpPort, _ := strconv.Atoi(strings.TrimSpace(sysCfg["notify_smtp_port"]))
+	if smtpPort <= 0 {
+		smtpPort = 587
+	}
+	smtpTLS := strings.TrimSpace(sysCfg["notify_smtp_tls"])
+	if smtpTLS == "" {
+		smtpTLS = "starttls"
+	}
+	e.notifyCfg = model.NotifySettings{
+		Enabled:         sysCfg["notify_enabled"] == "true",
+		Channel:         sysCfg["notify_channel"],
+		WebhookURL:      sysCfg["notify_webhook_url"],
+		WebhookSecret:   sysCfg["notify_webhook_secret"],
+		NotifyOnResolve: sysCfg["notify_on_resolve"] != "false",
+		EmailEnabled:    sysCfg["notify_email_enabled"] == "true",
+		SMTPHost:        sysCfg["notify_smtp_host"],
+		SMTPPort:        smtpPort,
+		SMTPUser:        sysCfg["notify_smtp_user"],
+		SMTPPassword:    sysCfg["notify_smtp_password"],
+		SMTPTLS:         smtpTLS,
+		SMTPFrom:        sysCfg["notify_smtp_from"],
+		EmailTo:         sysCfg["notify_email_to"],
+	}
+	if rErr == nil {
+		e.rules = rules
+		for _, r := range rules {
+			if r.RuleType == "PORT_SCAN_ATTACK" && r.WarningThreshold > 0 {
+				e.portScanThreshold = uint64(r.WarningThreshold)
+			}
+			if r.RuleType == "DEVICE_SILENCE" && r.WarningThreshold > 0 {
+				e.silenceMinutes = int(r.WarningThreshold)
+			}
+		}
+	}
+	if eErr == nil {
+		for i := range events {
+			ev := events[i]
+			key := ev.DedupKey
+			if ev.Status == "RESOLVED" || key == "" {
+				key = "RESOLVED:" + ev.ID
+			}
+			cp := ev
+			e.eventsByKey[key] = &cp
+		}
 	}
 }
 
@@ -61,142 +165,759 @@ func (e *Engine) GetConfig() (uint64, int) {
 
 func (e *Engine) SetConfig(portScan uint64, silenceMin int) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if portScan > 0 {
 		e.portScanThreshold = portScan
 	}
 	if silenceMin > 0 {
 		e.silenceMinutes = silenceMin
 	}
-}
-
-func (e *Engine) Start() {
-	log.Printf("[*] NBA Alert Engine started (Alert Output: %s, PortScanThreshold: %d, SilenceMinutes: %d)",
-		e.outputFile, e.portScanThreshold, e.silenceMinutes)
-	go e.runPortScanDetector()
-	go e.runSilenceDetector()
-}
-
-func (e *Engine) recordAlert(a AlertEvent) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	// Dedup recently recorded alerts of same type and source within 1 minute
-	now := time.Now()
-	for _, exist := range e.alerts {
-		if exist.Type == a.Type && exist.Source == a.Source {
-			t, _ := time.Parse(time.RFC3339, exist.Timestamp)
-			if now.Sub(t) < time.Minute {
-				return // Skip duplicate
-			}
+	for i := range e.rules {
+		if e.rules[i].RuleType == "PORT_SCAN_ATTACK" && portScan > 0 {
+			e.rules[i].WarningThreshold = float64(portScan)
+			e.rules[i].CriticalThreshold = math.Max(float64(portScan)*2.5, float64(portScan)+50)
+		}
+		if e.rules[i].RuleType == "DEVICE_SILENCE" && silenceMin > 0 {
+			e.rules[i].WarningThreshold = float64(silenceMin)
+			e.rules[i].CriticalThreshold = float64(silenceMin * 3)
 		}
 	}
+	e.mu.Unlock()
 
-	e.alerts = append([]AlertEvent{a}, e.alerts...)
-	if len(e.alerts) > 100 {
-		e.alerts = e.alerts[:100]
-	}
-
-	log.Printf("[ALERT][%s][%s] %s - %s", a.Severity, a.Type, a.Title, a.Description)
-
-	// Persist to alert_output.json
-	data, err := json.MarshalIndent(e.alerts, "", "  ")
-	if err == nil {
-		_ = os.WriteFile(e.outputFile, data, 0644)
-	}
-}
-
-// 1. NBA Port Scan Detection: Single Source hitting > 100 destination ports within 1 minute
-func (e *Engine) runPortScanDetector() {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-
-	for e.running {
-		<-ticker.C
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		e.mu.RLock()
-		thresh := e.portScanThreshold
-		e.mu.RUnlock()
-
-		query := fmt.Sprintf(`
-			SELECT
-				src_ip,
-				count(DISTINCT dst_port) AS scanned_ports,
-				count() AS fl_count,
-				sum(bytes) AS vol
-			FROM ntopng.flows_raw
-			WHERE first_switched >= now() - INTERVAL 2 MINUTE
-			GROUP BY src_ip
-			HAVING scanned_ports >= %d
-		`, thresh)
-		rows, err := e.conn.Query(ctx, query)
-		if err == nil {
-			for rows.Next() {
-				var srcIP string
-				var scannedPorts, flCount, vol uint64
-				if err := rows.Scan(&srcIP, &scannedPorts, &flCount, &vol); err == nil {
-					e.recordAlert(AlertEvent{
-						ID:          fmt.Sprintf("SCAN-%d", time.Now().UnixNano()),
-						Type:        "PORT_SCAN_ATTACK",
-						Severity:    SeverityHigh,
-						Title:       fmt.Sprintf("检测到源主机 %s 正在进行大范围端口扫描探测", srcIP),
-						Description: fmt.Sprintf("单源 IP 在短时间内尝试连接了 %d 个不同的目标端口，具有强烈的网络攻击/渗透特征！", scannedPorts),
-						Source:      srcIP,
-						Timestamp:   time.Now().Format(time.RFC3339),
-						Metrics: map[string]interface{}{
-							"attacker_ip":   srcIP,
-							"scanned_ports": scannedPorts,
-							"total_packets": flCount,
-							"total_bytes":   vol,
-						},
-					})
-				}
-			}
-			rows.Close()
-		}
-		cancel()
-	}
-}
-
-// 2. Flow Silence Detection: Alerts if no flow arrives in configured consecutive minutes
-func (e *Engine) runSilenceDetector() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	for e.running {
-		<-ticker.C
+	// Sync back to built-in rules & system_configs in DB
+	if e.repo != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		var maxTime time.Time
-		err := e.conn.QueryRow(ctx, "SELECT max(first_switched) FROM ntopng.flows_raw").Scan(&maxTime)
-		if err == nil && !maxTime.IsZero() {
-			silenceDuration := time.Since(maxTime)
-			e.mu.RLock()
-			silenceLimit := time.Duration(e.silenceMinutes) * time.Minute
-			e.mu.RUnlock()
-			if silenceDuration > silenceLimit {
-				e.recordAlert(AlertEvent{
-					ID:          fmt.Sprintf("SILENCE-%d", time.Now().UnixNano()),
-					Type:        "FLOW_SILENCE",
-					Severity:    SeverityCritical,
-					Title:       "网络流上报中断静默告警 (Flow Silence)",
-					Description: fmt.Sprintf("采集器已连续 %.1f 分钟未接收到新的 NetFlow 数据流，疑似核心交换机配置变更或网络故障！", silenceDuration.Minutes()),
-					Source:      "Collector-Engine",
-					Timestamp:   time.Now().Format(time.RFC3339),
-					Metrics: map[string]interface{}{
-						"last_seen":        maxTime.Format("2006-01-02 15:04:05"),
-						"silence_duration": silenceDuration.String(),
-					},
-				})
+		defer cancel()
+		cfgMap := map[string]string{}
+		if portScan > 0 {
+			cfgMap["port_scan_threshold"] = strconv.FormatUint(portScan, 10)
+		}
+		if silenceMin > 0 {
+			cfgMap["silence_minutes"] = strconv.Itoa(silenceMin)
+		}
+		if len(cfgMap) > 0 {
+			_ = e.repo.SaveSystemConfigs(ctx, cfgMap)
+		}
+		e.mu.RLock()
+		for _, r := range e.rules {
+			if r.ID == "builtin-port-scan" || r.ID == "builtin-device-silence" {
+				_ = e.repo.SaveAlertRule(ctx, r)
 			}
 		}
-		cancel()
+		e.mu.RUnlock()
 	}
 }
 
-func (e *Engine) GetAlerts() []AlertEvent {
+func (e *Engine) GetNotifySettings() model.NotifySettings {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	res := make([]AlertEvent, len(e.alerts))
-	copy(res, e.alerts)
+	return e.notifyCfg
+}
+
+func (e *Engine) SetNotifySettings(cfg model.NotifySettings) {
+	e.mu.Lock()
+	e.notifyCfg = cfg
+	e.mu.Unlock()
+}
+
+func (e *Engine) ReloadRules(ctx context.Context) error {
+	if e.repo == nil {
+		return nil
+	}
+	rules, err := e.repo.GetAlertRules(ctx)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.rules = rules
+	for _, r := range rules {
+		if r.RuleType == "PORT_SCAN_ATTACK" && r.WarningThreshold > 0 {
+			e.portScanThreshold = uint64(r.WarningThreshold)
+		}
+		if r.RuleType == "DEVICE_SILENCE" && r.WarningThreshold > 0 {
+			e.silenceMinutes = int(r.WarningThreshold)
+		}
+	}
+	e.mu.Unlock()
+	return nil
+}
+
+// GetRules returns current alert rules loaded in engine
+func (e *Engine) GetRules() []model.AlertRule {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	res := make([]model.AlertRule, len(e.rules))
+	copy(res, e.rules)
 	return res
+}
+
+// GetAlerts returns active & recent alert events sorted with OPEN/ACKED first
+func (e *Engine) GetAlerts() []model.AlertEvent {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	res := make([]model.AlertEvent, 0, len(e.eventsByKey))
+	for _, ev := range e.eventsByKey {
+		res = append(res, *ev)
+	}
+	sortAlertEvents(res)
+	if len(res) > 200 {
+		res = res[:200]
+	}
+	return res
+}
+
+// GetAlertSummary computes alert dashboard counts + sorted event list
+func (e *Engine) GetAlertSummary(statusFilter string) model.AlertSummaryResponse {
+	all := e.GetAlerts()
+	resp := model.AlertSummaryResponse{
+		Events: make([]model.AlertEvent, 0, len(all)),
+	}
+	for _, ev := range all {
+		switch ev.Status {
+		case "OPEN":
+			resp.TotalActive++
+			switch ev.Severity {
+			case SeverityCritical:
+				resp.CriticalCount++
+			case SeverityHigh:
+				resp.HighCount++
+			default:
+				resp.MediumCount++
+			}
+		case "ACKED":
+			resp.TotalActive++
+			resp.AckedCount++
+		case "RESOLVED":
+			resp.ResolvedCount++
+		}
+		if statusFilter == "" || statusFilter == "ALL" || ev.Status == statusFilter {
+			resp.Events = append(resp.Events, ev)
+		}
+	}
+	return resp
+}
+
+// UpdateAlertStatus transitions an alert between OPEN, ACKED, and RESOLVED
+func (e *Engine) UpdateAlertStatus(ctx context.Context, alertID, newStatus, username, note string) (*model.AlertEvent, error) {
+	if newStatus != "OPEN" && newStatus != "ACKED" && newStatus != "RESOLVED" {
+		return nil, fmt.Errorf("无效告警状态: %s", newStatus)
+	}
+
+	e.mu.Lock()
+	var target *model.AlertEvent
+	var targetKey string
+	for k, ev := range e.eventsByKey {
+		if ev.ID == alertID {
+			target = ev
+			targetKey = k
+			break
+		}
+	}
+	if target == nil {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("未找到指定告警事件: %s", alertID)
+	}
+
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	target.Status = newStatus
+	if newStatus == "ACKED" {
+		target.AckedBy = username
+		target.AckNote = note
+		target.AckedAt = nowStr
+	} else if newStatus == "RESOLVED" {
+		target.ResolvedAt = nowStr
+		if note != "" {
+			target.AckNote = note
+		}
+		e.streakCounters[target.DedupKey] = 0
+		if targetKey == target.DedupKey {
+			delete(e.eventsByKey, targetKey)
+			e.eventsByKey["RESOLVED:"+target.ID] = target
+		}
+	} else if newStatus == "OPEN" {
+		target.ResolvedAt = ""
+	}
+	copied := *target
+	e.mu.Unlock()
+
+	e.persistEventSnapshot(ctx, copied)
+	return &copied, nil
+}
+
+func sortAlertEvents(list []model.AlertEvent) {
+	statusRank := func(s string) int {
+		switch s {
+		case "OPEN":
+			return 0
+		case "ACKED":
+			return 1
+		default:
+			return 2
+		}
+	}
+	sevRank := func(s string) int {
+		switch s {
+		case SeverityCritical:
+			return 0
+		case SeverityHigh:
+			return 1
+		case SeverityMedium:
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if statusRank(list[i].Status) != statusRank(list[j].Status) {
+			return statusRank(list[i].Status) < statusRank(list[j].Status)
+		}
+		if list[i].LastSeen != list[j].LastSeen {
+			return list[i].LastSeen > list[j].LastSeen
+		}
+		return sevRank(list[i].Severity) < sevRank(list[j].Severity)
+	})
+}
+
+func (e *Engine) runEvaluationLoop() {
+	// Initial delay lets DB/syncers warm up cleanly
+	time.Sleep(4 * time.Second)
+	e.EvaluateOnce()
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for e.running {
+		<-ticker.C
+		if !e.running {
+			break
+		}
+		e.EvaluateOnce()
+	}
+}
+
+// EvaluateOnce executes all enabled alert policies in a single cycle
+func (e *Engine) EvaluateOnce() {
+	if e.repo == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	rules := e.GetRules()
+	if len(rules) == 0 {
+		return
+	}
+
+	var needIfaceTraffic, needBaseline, needPortScan, needSilence bool
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		switch r.RuleType {
+		case "BANDWIDTH_UTILIZATION":
+			needIfaceTraffic = true
+		case "TRAFFIC_SPIKE":
+			needIfaceTraffic = true
+			needBaseline = true
+		case "PORT_SCAN_ATTACK":
+			needPortScan = true
+		case "DEVICE_SILENCE":
+			needSilence = true
+		}
+	}
+
+	var ifaceSamples []repository.InterfaceTrafficSample
+	if needIfaceTraffic {
+		ifaceSamples, _ = e.repo.QueryRecentInterfaceTraffic(ctx, 180)
+	}
+
+	var baselineMap map[string]float64
+	if needBaseline {
+		baselineMap = e.getOrRefreshBaseline(ctx)
+	}
+
+	var extraCIDRs []string
+	resolver := e.getResolver()
+	if resolver != nil {
+		extraCIDRs = resolver.GetSubnetCIDRs()
+	}
+
+	activeKeys := make(map[string]bool)
+
+	for _, rule := range rules {
+		if !rule.Enabled {
+			continue
+		}
+		switch rule.RuleType {
+		case "BANDWIDTH_UTILIZATION":
+			e.evalBandwidthRule(ctx, rule, ifaceSamples, extraCIDRs, activeKeys)
+		case "TRAFFIC_SPIKE":
+			e.evalSpikeRule(ctx, rule, ifaceSamples, baselineMap, extraCIDRs, activeKeys)
+		case "PORT_SCAN_ATTACK":
+			if needPortScan {
+				e.evalPortScanRule(ctx, rule, activeKeys)
+			}
+		case "DEVICE_SILENCE":
+			if needSilence {
+				e.evalSilenceRule(ctx, rule, activeKeys)
+			}
+		}
+	}
+
+	// Auto-resolve any active rule events whose condition has cleared
+	e.resolveClearedEvents(ctx, activeKeys)
+}
+
+func (e *Engine) getOrRefreshBaseline(ctx context.Context) map[string]float64 {
+	e.baselineMu.RLock()
+	if time.Since(e.baselineAt) < 5*time.Minute && len(e.baselineCache) > 0 {
+		cp := e.baselineCache
+		e.baselineMu.RUnlock()
+		return cp
+	}
+	e.baselineMu.RUnlock()
+
+	fresh, err := e.repo.QueryBaselineInterfaceTraffic(ctx)
+	if err == nil && fresh != nil {
+		e.baselineMu.Lock()
+		e.baselineCache = fresh
+		e.baselineAt = time.Now()
+		e.baselineMu.Unlock()
+		return fresh
+	}
+	e.baselineMu.RLock()
+	defer e.baselineMu.RUnlock()
+	return e.baselineCache
+}
+
+func (e *Engine) evalBandwidthRule(
+	ctx context.Context,
+	rule model.AlertRule,
+	samples []repository.InterfaceTrafficSample,
+	extraCIDRs []string,
+	activeKeys map[string]bool,
+) {
+	for _, s := range samples {
+		if rule.ExporterIP != "" && rule.ExporterIP != s.ExporterIP {
+			continue
+		}
+		if rule.IfIndex > 0 && rule.IfIndex != s.IfIndex {
+			continue
+		}
+
+		rateBps, dirLabel := selectDirectionRate(rule.Direction, s)
+		rateMbps := rateBps / 1e6
+		if rule.MinBaselineMbps > 0 && rateMbps < rule.MinBaselineMbps {
+			continue
+		}
+
+		var metricVal float64
+		var unit string
+		if rule.MetricUnit == "mbps" {
+			metricVal = math.Round(rateMbps*100) / 100.0
+			unit = "Mbps"
+		} else {
+			if s.SpeedMbps == 0 {
+				continue
+			}
+			metricVal = math.Round((rateMbps/float64(s.SpeedMbps))*10000) / 100.0
+			unit = "%"
+		}
+
+		severity, thresh, hit := evaluateThresholds(metricVal, rule.WarningThreshold, rule.CriticalThreshold, SeverityHigh)
+		if !hit {
+			continue
+		}
+
+		dedupKey := fmt.Sprintf("%s|%s|%d|%s", rule.ID, s.ExporterIP, s.IfIndex, rule.Direction)
+		activeKeys[dedupKey] = true
+		if !e.bumpAndCheckStreak(dedupKey, rule.DurationChecks) {
+			continue
+		}
+
+		topIPs, _ := e.repo.QueryTopInternalIPsForInterface(ctx, s.ExporterIP, s.IfIndex, rule.Direction, 180, 5, e.getResolver(), extraCIDRs)
+
+		culpritDesc := "暂无匹配内网终端流"
+		if len(topIPs) > 0 {
+			top := topIPs[0]
+			hostLabel := top.IP
+			if top.Hostname != "" {
+				hostLabel = fmt.Sprintf("%s (%s)", top.Hostname, top.IP)
+			}
+			culpritDesc = fmt.Sprintf("最大占用内网 IP: %s 速率 %s (占 %.1f%%)", hostLabel, top.FormattedRate, top.SharePct)
+		}
+
+		title := fmt.Sprintf("线路高负载告警: %s [%s] %s达 %.1f%s", s.DeviceName, s.DisplayName, dirLabel, metricVal, unit)
+		desc := fmt.Sprintf("实时带宽 %.2f Mbps (接口速率 %d Mbps, 阈值 %.1f%s)；%s",
+			rateMbps, s.SpeedMbps, thresh, unit, culpritDesc)
+
+		e.recordOrUpdateAlert(ctx, rule, model.AlertEvent{
+			DedupKey:       dedupKey,
+			RuleID:         rule.ID,
+			RuleName:       rule.Name,
+			Type:           rule.RuleType,
+			Severity:       severity,
+			ExporterIP:     s.ExporterIP,
+			DeviceName:     s.DeviceName,
+			IfIndex:        s.IfIndex,
+			IfName:         s.DisplayName,
+			Source:         fmt.Sprintf("%s (%s)", s.DeviceName, s.DisplayName),
+			Title:          title,
+			Description:    desc,
+			MetricValue:    metricVal,
+			ThresholdValue: thresh,
+			Unit:           unit,
+			TopInternalIPs: topIPs,
+			Metrics: map[string]interface{}{
+				"rx_mbps":    math.Round((s.RxBps/1e6)*100) / 100.0,
+				"tx_mbps":    math.Round((s.TxBps/1e6)*100) / 100.0,
+				"speed_mbps": s.SpeedMbps,
+				"direction":  dirLabel,
+			},
+		})
+	}
+}
+
+func (e *Engine) evalSpikeRule(
+	ctx context.Context,
+	rule model.AlertRule,
+	samples []repository.InterfaceTrafficSample,
+	baselineMap map[string]float64,
+	extraCIDRs []string,
+	activeKeys map[string]bool,
+) {
+	for _, s := range samples {
+		if rule.ExporterIP != "" && rule.ExporterIP != s.ExporterIP {
+			continue
+		}
+		if rule.IfIndex > 0 && rule.IfIndex != s.IfIndex {
+			continue
+		}
+		baseBps, ok := baselineMap[fmt.Sprintf("%s|%d", s.ExporterIP, s.IfIndex)]
+		if !ok || baseBps < 1e5 {
+			continue // Ignore sub-100Kbps quiet baselines
+		}
+
+		curMbps := s.TotalBps / 1e6
+		if rule.MinBaselineMbps > 0 && curMbps < rule.MinBaselineMbps {
+			continue
+		}
+
+		ratio := math.Round((s.TotalBps/baseBps)*100) / 100.0
+		severity, thresh, hit := evaluateThresholds(ratio, rule.WarningThreshold, rule.CriticalThreshold, SeverityMedium)
+		if !hit {
+			continue
+		}
+
+		dedupKey := fmt.Sprintf("%s|%s|%d", rule.ID, s.ExporterIP, s.IfIndex)
+		activeKeys[dedupKey] = true
+		if !e.bumpAndCheckStreak(dedupKey, rule.DurationChecks) {
+			continue
+		}
+
+		topIPs, _ := e.repo.QueryTopInternalIPsForInterface(ctx, s.ExporterIP, s.IfIndex, "all", 180, 5, e.getResolver(), extraCIDRs)
+		culpritDesc := ""
+		if len(topIPs) > 0 {
+			top := topIPs[0]
+			culpritDesc = fmt.Sprintf("；主要内网发起/接收 IP: %s (%s, 占 %.1f%%)", top.IP, top.FormattedRate, top.SharePct)
+		}
+
+		title := fmt.Sprintf("突发流量异常: %s [%s] 较 24h 基线暴涨 %.1f 倍", s.DeviceName, s.DisplayName, ratio)
+		desc := fmt.Sprintf("当前总带宽 %.2f Mbps，24h 历史基线仅 %.2f Mbps (超 %.1f 倍阈值)%s",
+			curMbps, baseBps/1e6, thresh, culpritDesc)
+
+		e.recordOrUpdateAlert(ctx, rule, model.AlertEvent{
+			DedupKey:       dedupKey,
+			RuleID:         rule.ID,
+			RuleName:       rule.Name,
+			Type:           rule.RuleType,
+			Severity:       severity,
+			ExporterIP:     s.ExporterIP,
+			DeviceName:     s.DeviceName,
+			IfIndex:        s.IfIndex,
+			IfName:         s.DisplayName,
+			Source:         fmt.Sprintf("%s (%s)", s.DeviceName, s.DisplayName),
+			Title:          title,
+			Description:    desc,
+			MetricValue:    ratio,
+			ThresholdValue: thresh,
+			Unit:           "x",
+			TopInternalIPs: topIPs,
+			Metrics: map[string]interface{}{
+				"current_mbps":  math.Round(curMbps*100) / 100.0,
+				"baseline_mbps": math.Round((baseBps/1e6)*100) / 100.0,
+				"spike_ratio":   ratio,
+			},
+		})
+	}
+}
+
+func (e *Engine) evalPortScanRule(ctx context.Context, rule model.AlertRule, activeKeys map[string]bool) {
+	minPorts := uint64(math.Max(rule.WarningThreshold, 10))
+	hits, err := e.repo.QueryPortScanSources(ctx, minPorts, rule.IgnoreCIDRs)
+	if err != nil {
+		return
+	}
+	for _, h := range hits {
+		if rule.ExporterIP != "" && rule.ExporterIP != h.ExporterIP {
+			continue
+		}
+		severity, thresh, _ := evaluateThresholds(float64(h.ScannedPorts), rule.WarningThreshold, rule.CriticalThreshold, SeverityHigh)
+
+		dedupKey := fmt.Sprintf("%s|%s", rule.ID, h.SrcIP)
+		activeKeys[dedupKey] = true
+		if !e.bumpAndCheckStreak(dedupKey, rule.DurationChecks) {
+			continue
+		}
+
+		hostname := ""
+		if res := e.getResolver(); res != nil {
+			_, hostname, _ = res.Resolve(h.SrcIP)
+		}
+		hostTag := h.SrcIP
+		if hostname != "" {
+			hostTag = fmt.Sprintf("%s (%s)", hostname, h.SrcIP)
+		}
+
+		e.recordOrUpdateAlert(ctx, rule, model.AlertEvent{
+			DedupKey:       dedupKey,
+			RuleID:         rule.ID,
+			RuleName:       rule.Name,
+			Type:           rule.RuleType,
+			Severity:       severity,
+			ExporterIP:     h.ExporterIP,
+			Source:         h.SrcIP,
+			Title:          fmt.Sprintf("异常端口扫描告警: 源主机 %s 短时探测 %d 个端口", hostTag, h.ScannedPorts),
+			Description:    fmt.Sprintf("在最近 2 分钟内向 %d 个不同目标端口发起 %d 条流连接，请核查是否失陷或未加入白名单扫描器", h.ScannedPorts, h.FlowCount),
+			MetricValue:    float64(h.ScannedPorts),
+			ThresholdValue: thresh,
+			Unit:           "端口",
+			TopInternalIPs: []model.TopInternalIPItem{{
+				IP:            h.SrcIP,
+				Hostname:      hostname,
+				TxBytes:       h.TotalBytes,
+				TotalBytes:    h.TotalBytes,
+				FormattedRate: fmt.Sprintf("%d ports/2m", h.ScannedPorts),
+				SharePct:      100,
+			}},
+			Metrics: map[string]interface{}{
+				"attacker_ip":   h.SrcIP,
+				"scanned_ports": h.ScannedPorts,
+				"total_packets": h.FlowCount,
+				"total_bytes":   h.TotalBytes,
+			},
+		})
+	}
+}
+
+func (e *Engine) evalSilenceRule(ctx context.Context, rule model.AlertRule, activeKeys map[string]bool) {
+	samples, err := e.repo.QueryExporterLastSeen(ctx)
+	if err != nil {
+		return
+	}
+	for _, s := range samples {
+		if rule.ExporterIP != "" && rule.ExporterIP != s.ExporterIP {
+			continue
+		}
+		if !s.HasFlows {
+			continue
+		}
+		silenceMin := math.Round(time.Since(s.LastSeen).Minutes()*10) / 10.0
+		severity, thresh, hit := evaluateThresholds(silenceMin, rule.WarningThreshold, rule.CriticalThreshold, SeverityHigh)
+		if !hit {
+			continue
+		}
+
+		dedupKey := fmt.Sprintf("%s|%s", rule.ID, s.ExporterIP)
+		activeKeys[dedupKey] = true
+		if !e.bumpAndCheckStreak(dedupKey, rule.DurationChecks) {
+			continue
+		}
+
+		devLabel := s.DeviceName
+		if devLabel == "" {
+			devLabel = s.ExporterIP
+		}
+
+		e.recordOrUpdateAlert(ctx, rule, model.AlertEvent{
+			DedupKey:       dedupKey,
+			RuleID:         rule.ID,
+			RuleName:       rule.Name,
+			Type:           rule.RuleType,
+			Severity:       severity,
+			ExporterIP:     s.ExporterIP,
+			DeviceName:     devLabel,
+			Source:         s.ExporterIP,
+			Title:          fmt.Sprintf("设备流采集断流告警: %s 已断流 %.1f 分钟", devLabel, silenceMin),
+			Description:    fmt.Sprintf("导出器 %s (%s) 最近一条 NetFlow/sFlow 停留在 %s，已超过阈值 %.0f 分钟未收到流报文", devLabel, s.ExporterIP, s.LastSeen.Format("15:04:05"), thresh),
+			MetricValue:    silenceMin,
+			ThresholdValue: thresh,
+			Unit:           "分钟",
+			Metrics: map[string]interface{}{
+				"exporter_ip":     s.ExporterIP,
+				"last_seen":       s.LastSeen.Format("2006-01-02 15:04:05"),
+				"silence_minutes": silenceMin,
+			},
+		})
+	}
+}
+
+func selectDirectionRate(direction string, s repository.InterfaceTrafficSample) (float64, string) {
+	switch direction {
+	case "inbound":
+		return s.RxBps, "入向 (Rx)"
+	case "outbound":
+		return s.TxBps, "出向 (Tx)"
+	case "total":
+		return s.TotalBps, "双向合计"
+	default:
+		if s.RxBps >= s.TxBps {
+			return s.RxBps, "入向 (Rx)"
+		}
+		return s.TxBps, "出向 (Tx)"
+	}
+}
+
+func evaluateThresholds(val, warnThresh, critThresh float64, defaultWarnSev string) (severity string, matchedThresh float64, hit bool) {
+	if critThresh > 0 && val >= critThresh {
+		return SeverityCritical, critThresh, true
+	}
+	if warnThresh > 0 && val >= warnThresh {
+		return defaultWarnSev, warnThresh, true
+	}
+	return "", 0, false
+}
+
+func (e *Engine) bumpAndCheckStreak(dedupKey string, required uint8) bool {
+	if required <= 1 {
+		return true
+	}
+	e.mu.Lock()
+	e.streakCounters[dedupKey]++
+	count := e.streakCounters[dedupKey]
+	e.mu.Unlock()
+	return count >= int(required)
+}
+
+func (e *Engine) recordOrUpdateAlert(ctx context.Context, rule model.AlertRule, incoming model.AlertEvent) {
+	now := time.Now()
+	nowStr := now.Format("2006-01-02 15:04:05")
+
+	e.mu.Lock()
+	existing, exists := e.eventsByKey[incoming.DedupKey]
+	var shouldNotify bool
+	var snapshot model.AlertEvent
+
+	if exists && existing.Status != "RESOLVED" {
+		// Merge update onto active OPEN/ACKED alert to avoid alert fatigue spam
+		existing.Severity = incoming.Severity
+		existing.Title = incoming.Title
+		existing.Description = incoming.Description
+		existing.MetricValue = incoming.MetricValue
+		existing.ThresholdValue = incoming.ThresholdValue
+		existing.TopInternalIPs = incoming.TopInternalIPs
+		existing.Metrics = incoming.Metrics
+		existing.LastSeen = nowStr
+		existing.Timestamp = now.Format(time.RFC3339)
+		existing.HitCount++
+		snapshot = *existing
+	} else {
+		incoming.ID = fmt.Sprintf("ALT-%d", now.UnixNano())
+		incoming.Status = "OPEN"
+		incoming.FirstSeen = nowStr
+		incoming.LastSeen = nowStr
+		incoming.Timestamp = now.Format(time.RFC3339)
+		incoming.HitCount = 1
+		e.eventsByKey[incoming.DedupKey] = &incoming
+		snapshot = incoming
+	}
+
+	cooldown := time.Duration(rule.CooldownMinutes) * time.Minute
+	if cooldown <= 0 {
+		cooldown = 10 * time.Minute
+	}
+	lastSent := e.lastNotified[incoming.DedupKey]
+	if rule.NotifyEnabled && HasActiveChannel(e.notifyCfg) && (lastSent.IsZero() || now.Sub(lastSent) >= cooldown) {
+		shouldNotify = true
+		e.lastNotified[incoming.DedupKey] = now
+		e.eventsByKey[incoming.DedupKey].Notified = true
+		snapshot.Notified = true
+	}
+	notifyCfg := e.notifyCfg
+	e.mu.Unlock()
+
+	if !exists || (exists && existing.HitCount == 1) {
+		log.Printf("[ALERT][%s][%s] %s - %s", snapshot.Severity, snapshot.Type, snapshot.Title, snapshot.Description)
+	}
+
+	e.persistEventSnapshot(ctx, snapshot)
+
+	if shouldNotify {
+		go func(cfg model.NotifySettings, ev model.AlertEvent) {
+			nCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			if err := SendAlertNotifications(nCtx, cfg, ev, false); err != nil {
+				log.Printf("[WARN] Alert notification failed (%s): %v", ev.ID, err)
+			}
+		}(notifyCfg, snapshot)
+	}
+}
+
+func (e *Engine) resolveClearedEvents(ctx context.Context, activeKeys map[string]bool) {
+	now := time.Now()
+	nowStr := now.Format("2006-01-02 15:04:05")
+	var resolved []model.AlertEvent
+	var notifyCfg model.NotifySettings
+
+	e.mu.Lock()
+	for k, ev := range e.eventsByKey {
+		if ev.Status == "RESOLVED" {
+			continue
+		}
+		if !activeKeys[k] {
+			// Check lastSeen grace period (45s) before closing to survive transient query misses
+			lastT, err := time.ParseInLocation("2006-01-02 15:04:05", ev.LastSeen, time.Local)
+			if err == nil && now.Sub(lastT) < 45*time.Second {
+				continue
+			}
+			ev.Status = "RESOLVED"
+			ev.ResolvedAt = nowStr
+			ev.LastSeen = nowStr
+			e.streakCounters[k] = 0
+			resolved = append(resolved, *ev)
+			delete(e.eventsByKey, k)
+			e.eventsByKey["RESOLVED:"+ev.ID] = ev
+		}
+	}
+	notifyCfg = e.notifyCfg
+	e.mu.Unlock()
+
+	for _, ev := range resolved {
+		log.Printf("[ALERT][RESOLVED] %s (%s)", ev.Title, ev.ID)
+		e.persistEventSnapshot(ctx, ev)
+		if HasActiveChannel(notifyCfg) && notifyCfg.NotifyOnResolve {
+			go func(cfg model.NotifySettings, event model.AlertEvent) {
+				nCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer cancel()
+				if err := SendAlertNotifications(nCtx, cfg, event, true); err != nil {
+					log.Printf("[WARN] Alert recovery notification failed (%s): %v", event.ID, err)
+				}
+			}(notifyCfg, ev)
+		}
+	}
+}
+
+func (e *Engine) persistEventSnapshot(ctx context.Context, ev model.AlertEvent) {
+	if e.repo != nil {
+		if err := e.repo.SaveAlertEvent(ctx, ev); err != nil {
+			log.Printf("[WARN] Failed to persist alert event %s to ClickHouse: %v", ev.ID, err)
+		}
+	}
+
+	if e.outputFile != "" {
+		all := e.GetAlerts()
+		data, err := json.MarshalIndent(all, "", "  ")
+		if err == nil {
+			_ = os.WriteFile(e.outputFile, data, 0644)
+		}
+	}
 }

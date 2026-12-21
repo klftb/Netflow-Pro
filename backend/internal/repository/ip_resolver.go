@@ -9,8 +9,26 @@ import (
 )
 
 type SubnetRule struct {
-	Name  string
-	IPNet *net.IPNet
+	Name       string
+	Department string
+	IPNet      *net.IPNet
+}
+
+var defaultInternalCIDRs []*net.IPNet
+
+func init() {
+	for _, cidr := range []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"100.64.0.0/10", // RFC 6598 CGNAT
+		"fd00::/8",      // IPv6 ULA
+		"fe80::/10",     // IPv6 Link-Local
+	} {
+		if _, ipNet, err := net.ParseCIDR(cidr); err == nil {
+			defaultInternalCIDRs = append(defaultInternalCIDRs, ipNet)
+		}
+	}
 }
 
 // IPResolver manages high-speed, thread-safe in-memory IP to Hostname/DNS resolution
@@ -55,8 +73,9 @@ func (r *IPResolver) Reload(ctx context.Context, repo *ClickHouseRepo) error {
 		_, ipNet, err := net.ParseCIDR(cidr)
 		if err == nil && ipNet != nil {
 			subnetRules = append(subnetRules, SubnetRule{
-				Name:  g.GroupName,
-				IPNet: ipNet,
+				Name:       g.GroupName,
+				Department: g.Department,
+				IPNet:      ipNet,
 			})
 		}
 	}
@@ -105,6 +124,76 @@ func (r *IPResolver) Resolve(ip string) (displayName string, matchedName string,
 
 	// Fallback
 	return ip, "", ""
+}
+
+// ResolveDetail returns display name, matched hostname/subnet, source, and matched subnet & department metadata
+func (r *IPResolver) ResolveDetail(ip string) (displayName string, matchedName string, source string, subnetName string, department string) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return "", "", "", "", ""
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	parsedIP := net.ParseIP(ip)
+	if parsedIP != nil {
+		for _, s := range r.subnets {
+			if s.IPNet.Contains(parsedIP) {
+				subnetName = s.Name
+				department = s.Department
+				break
+			}
+		}
+	}
+
+	if h, ok := r.netboxMap[ip]; ok && h != "" {
+		return fmt.Sprintf("%s (%s)", h, ip), h, "Netbox", subnetName, department
+	}
+	if h, ok := r.localHostMap[ip]; ok && h != "" {
+		return fmt.Sprintf("%s (%s)", h, ip), h, "Local", subnetName, department
+	}
+	if subnetName != "" {
+		return fmt.Sprintf("%s (%s)", subnetName, ip), subnetName, "Local", subnetName, department
+	}
+	return ip, "", "", "", ""
+}
+
+// IsInternalIP checks whether ip falls within any user-defined business group CIDR or RFC1918/RFC6598 private block
+func (r *IPResolver) IsInternalIP(ip string) bool {
+	parsedIP := net.ParseIP(strings.TrimSpace(ip))
+	if parsedIP == nil {
+		return false
+	}
+	if parsedIP.IsPrivate() || parsedIP.IsLoopback() || parsedIP.IsLinkLocalUnicast() {
+		return true
+	}
+	for _, n := range defaultInternalCIDRs {
+		if n.Contains(parsedIP) {
+			return true
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, s := range r.subnets {
+		if s.IPNet.Contains(parsedIP) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetSubnetCIDRs returns normalized CIDR strings from business groups for SQL-side internal IP filtering
+func (r *IPResolver) GetSubnetCIDRs() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	res := make([]string, 0, len(r.subnets))
+	for _, s := range r.subnets {
+		if s.IPNet != nil {
+			res = append(res, s.IPNet.String())
+		}
+	}
+	return res
 }
 
 // GetHostCounts returns total active count of Netbox and Local hosts cached

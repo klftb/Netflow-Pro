@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"flow-analytics-backend/internal/auth"
+	"flow-analytics-backend/internal/ingest"
 	"flow-analytics-backend/internal/librenms"
 	"flow-analytics-backend/internal/model"
 	"flow-analytics-backend/internal/netbox"
@@ -16,10 +17,15 @@ import (
 )
 
 type Manager struct {
-	repo         *repository.ClickHouseRepo
-	libreClient  *librenms.Client
-	netboxClient *netbox.Client
-	ldapClient   *auth.LDAPClient
+	repo          *repository.ClickHouseRepo
+	libreClient   *librenms.Client
+	netboxClient  *netbox.Client
+	ldapClient    *auth.LDAPClient
+	ingestStatsFn func() ingest.ConsumerStats
+}
+
+func (m *Manager) SetIngestStatsProvider(fn func() ingest.ConsumerStats) {
+	m.ingestStatsFn = fn
 }
 
 func NewManager(
@@ -250,20 +256,49 @@ func (m *Manager) RunInspection(ctx context.Context) (*model.InspectionReport, e
 	}
 	report.Items = append(report.Items, chItem)
 
-	// [Check 6]: NetFlow UDP 2055 Ingestion Port
+	// [Check 5.5]: Kafka Consumer Worker Ingestion Pipeline (if enabled)
+	if m.ingestStatsFn != nil {
+		ks := m.ingestStatsFn()
+		kItem := model.InspectionItem{
+			ID:       "ingest_kafka_consumer",
+			Category: "pipeline",
+			Name:     "Kafka 削峰消费入库 Worker 状态",
+		}
+		if ks.LastError == "" {
+			kItem.Status = "pass"
+			kItem.Message = fmt.Sprintf("Kafka -> ClickHouse 消费通道正常运行 (累计写入 %d 条流)", ks.InsertedRows)
+			kItem.Details = fmt.Sprintf("Topic: %s | Group: %s | 消费消息数: %d | 异常重试次数: %d", ks.Topic, ks.GroupID, ks.ConsumedMsgs, ks.BatchErrors)
+		} else {
+			kItem.Status = "warn"
+			kItem.Message = "Kafka 消费写入存在重试告警: " + ks.LastError
+			kItem.Details = fmt.Sprintf("Topic: %s | 累计写入: %d | 异常重试: %d", ks.Topic, ks.InsertedRows, ks.BatchErrors)
+			kItem.Suggestion = "检查 ClickHouse 连接及 flow-kafka 容器状态，未提交偏移量将在恢复后自动追平"
+			report.Score -= 10
+		}
+		report.Items = append(report.Items, kItem)
+	}
+
+	// [Check 6]: NetFlow (2055) & sFlow (6343) UDP Ingestion Ports
 	portStart := time.Now()
 	portOut, _ := exec.CommandContext(ctx, "ss", "-u", "-a", "-n").CombinedOutput()
 	portDuration := time.Since(portStart).Milliseconds()
+	portStr := string(portOut)
+	hasNetFlowPort := strings.Contains(portStr, ":2055")
+	hasSFlowPort := strings.Contains(portStr, ":6343")
 	portItem := model.InspectionItem{
 		ID:        "collector_port_2055",
 		Category:  "collector",
-		Name:      "NetFlow UDP 2055 采集端口监听状态",
+		Name:      "NetFlow (2055) / sFlow (6343) UDP 采集端口状态",
 		LatencyMs: portDuration,
 	}
-	if strings.Contains(string(portOut), ":2055") {
+	if hasNetFlowPort && hasSFlowPort {
 		portItem.Status = "pass"
-		portItem.Message = "UDP 2055 端口正常监听就绪"
-		portItem.Details = "全网 NetFlow v5/v9/IPFIX 数据包持续接收通道处于 Active 状态"
+		portItem.Message = "UDP 2055 (NetFlow/IPFIX) 与 UDP 6343 (sFlow) 均已监听就绪"
+		portItem.Details = "全网 NetFlow v5/v9/IPFIX 与 sFlow v5 数据包采集通道处于 Active 状态"
+	} else if hasNetFlowPort {
+		portItem.Status = "pass"
+		portItem.Message = "UDP 2055 端口正常监听就绪 (sFlow 6343 未开启)"
+		portItem.Details = "NetFlow v5/v9/IPFIX 采集通道活跃；如需接收 sFlow 请确认 collector 启用 --sflow-port 6343"
 	} else {
 		portItem.Status = "fail"
 		portItem.Message = "UDP 2055 端口未在监听，网络流无法接收"
@@ -346,18 +381,19 @@ func (m *Manager) RunInspection(ctx context.Context) (*model.InspectionReport, e
 	uptimeOut, _ := exec.CommandContext(ctx, "uptime").CombinedOutput()
 
 	diskUsage := parseDiskUsage(string(diskOut))
+	diskPct := parseDiskUsagePct(string(diskOut))
 	memUsage := parseMemoryUsage(string(memOut))
 	loadAvg := parseUptimeLoad(string(uptimeOut))
 
 	hostItem.Details = fmt.Sprintf("根分区磁盘: %s | 物理内存: %s | %s", diskUsage, memUsage, loadAvg)
-	if strings.Contains(diskUsage, "9") && (strings.Contains(diskUsage, "90%") || strings.Contains(diskUsage, "95%")) {
+	if diskPct >= 90 {
 		hostItem.Status = "fail"
-		hostItem.Message = "主机根分区磁盘使用率超过 90%！"
+		hostItem.Message = fmt.Sprintf("主机根分区磁盘使用率已达 %d%% (>= 90%%)！", diskPct)
 		hostItem.Suggestion = "清理磁盘日志或扩容根目录空间"
 		report.Score -= 20
-	} else if strings.Contains(diskUsage, "8") && strings.Contains(diskUsage, "85%") {
+	} else if diskPct >= 85 {
 		hostItem.Status = "warn"
-		hostItem.Message = "磁盘使用率较高，建议预警监控"
+		hostItem.Message = fmt.Sprintf("磁盘使用率已达 %d%% (>= 85%%)，建议预警监控", diskPct)
 		report.Score -= 5
 	} else {
 		hostItem.Status = "pass"
@@ -391,6 +427,22 @@ func (m *Manager) RunInspection(ctx context.Context) (*model.InspectionReport, e
 
 	report.DurationMs = time.Since(start).Milliseconds()
 	return report, nil
+}
+
+func parseDiskUsagePct(out string) int {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) >= 2 {
+		fields := strings.Fields(lines[1])
+		for _, f := range fields {
+			if strings.HasSuffix(f, "%") {
+				pctStr := strings.TrimSuffix(f, "%")
+				if v, err := strconv.Atoi(pctStr); err == nil {
+					return v
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func parseDiskUsage(out string) string {

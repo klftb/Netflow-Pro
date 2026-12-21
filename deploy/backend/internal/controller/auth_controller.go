@@ -5,18 +5,24 @@ import (
 
 	"flow-analytics-backend/internal/auth"
 	"flow-analytics-backend/internal/model"
+	"flow-analytics-backend/internal/repository"
 
 	"github.com/gin-gonic/gin"
 )
 
 type AuthController struct {
 	authService *auth.AuthService
+	repo        *repository.ClickHouseRepo
 }
 
 func NewAuthController(authService *auth.AuthService) *AuthController {
 	return &AuthController{
 		authService: authService,
 	}
+}
+
+func (ctrl *AuthController) SetRepo(repo *repository.ClickHouseRepo) {
+	ctrl.repo = repo
 }
 
 // RegisterRoutes registers auth API routes
@@ -42,11 +48,33 @@ func (ctrl *AuthController) Login(c *gin.Context) {
 
 	resp, err := ctrl.authService.Login(c.Request.Context(), req.Username, req.Password)
 	if err != nil {
+		if ctrl.repo != nil {
+			_ = ctrl.repo.InsertAuditLog(c.Request.Context(), model.AuditLogEntry{
+				Username: req.Username,
+				Role:     "unknown",
+				Action:   "LOGIN_FAILED",
+				Target:   req.Username,
+				Detail:   err.Error(),
+				ClientIP: c.ClientIP(),
+				Status:   "FAILED",
+			})
+		}
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"code":    401,
 			"message": err.Error(),
 		})
 		return
+	}
+	if ctrl.repo != nil && resp != nil && resp.User != nil {
+		_ = ctrl.repo.InsertAuditLog(c.Request.Context(), model.AuditLogEntry{
+			Username: resp.User.Username,
+			Role:     resp.User.Role,
+			Action:   "LOGIN_SUCCESS",
+			Target:   resp.User.AuthType,
+			Detail:   "User logged in successfully",
+			ClientIP: c.ClientIP(),
+			Status:   "SUCCESS",
+		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -107,12 +135,14 @@ func (ctrl *AuthController) ChangePassword(c *gin.Context) {
 	}
 
 	if err := ctrl.authService.ChangePassword(c.Request.Context(), username, req.OldPassword, req.NewPassword); err != nil {
+		recordAudit(ctrl.repo, c, "CHANGE_PASSWORD", username, err.Error(), "FAILED")
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    4001,
 			"message": err.Error(),
 		})
 		return
 	}
+	recordAudit(ctrl.repo, c, "CHANGE_PASSWORD", username, "Local user changed password", "SUCCESS")
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":    0,

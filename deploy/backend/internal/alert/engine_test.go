@@ -1,0 +1,390 @@
+package alert
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/smtp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"flow-analytics-backend/internal/model"
+)
+
+func TestEvaluateThresholds(t *testing.T) {
+	sev, thresh, hit := evaluateThresholds(91.5, 70, 85, SeverityHigh)
+	if !hit || sev != SeverityCritical || thresh != 85 {
+		t.Fatalf("expected CRITICAL@85, got hit=%v sev=%s thresh=%v", hit, sev, thresh)
+	}
+
+	sev, thresh, hit = evaluateThresholds(75.0, 70, 85, SeverityHigh)
+	if !hit || sev != SeverityHigh || thresh != 70 {
+		t.Fatalf("expected HIGH@70, got hit=%v sev=%s thresh=%v", hit, sev, thresh)
+	}
+
+	_, _, hit = evaluateThresholds(65.0, 70, 85, SeverityHigh)
+	if hit {
+		t.Fatalf("expected no alert below warning threshold")
+	}
+}
+
+func TestAlertLifecycleAckResolveAndSummary(t *testing.T) {
+	e := NewEngine(nil, nil, "")
+	e.eventsByKey["k1"] = &model.AlertEvent{
+		ID:       "ALT-1",
+		DedupKey: "k1",
+		Type:     "BANDWIDTH_UTILIZATION",
+		Severity: SeverityCritical,
+		Status:   "OPEN",
+		Title:    "Line High",
+		LastSeen: "2026-12-18 14:00:00",
+	}
+	e.eventsByKey["k2"] = &model.AlertEvent{
+		ID:       "ALT-2",
+		DedupKey: "k2",
+		Type:     "PORT_SCAN_ATTACK",
+		Severity: SeverityHigh,
+		Status:   "OPEN",
+		Title:    "Port Scan",
+		LastSeen: "2026-12-18 13:59:00",
+	}
+
+	sum := e.GetAlertSummary("ALL")
+	if sum.TotalActive != 2 || sum.CriticalCount != 1 || sum.HighCount != 1 {
+		t.Fatalf("unexpected initial summary: %+v", sum)
+	}
+
+	updated, err := e.UpdateAlertStatus(context.Background(), "ALT-1", "ACKED", "admin", "正在联系用户限流")
+	if err != nil || updated.Status != "ACKED" || updated.AckedBy != "admin" {
+		t.Fatalf("ack failed: err=%v ev=%+v", err, updated)
+	}
+
+	sumAfterAck := e.GetAlertSummary("OPEN")
+	if len(sumAfterAck.Events) != 1 || sumAfterAck.AckedCount != 1 {
+		t.Fatalf("unexpected OPEN filter after ack: %+v", sumAfterAck)
+	}
+
+	updated, err = e.UpdateAlertStatus(context.Background(), "ALT-1", "RESOLVED", "admin", "已限流")
+	if err != nil || updated.Status != "RESOLVED" || updated.ResolvedAt == "" {
+		t.Fatalf("resolve failed: err=%v ev=%+v", err, updated)
+	}
+
+	sumAfterResolve := e.GetAlertSummary("ALL")
+	if sumAfterResolve.TotalActive != 1 || sumAfterResolve.ResolvedCount != 1 {
+		t.Fatalf("unexpected summary after resolve: %+v", sumAfterResolve)
+	}
+}
+
+func TestWebhookPayloadChannels(t *testing.T) {
+	var receivedBody map[string]interface{}
+	var receivedAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&receivedBody)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"errcode":0}`))
+	}))
+	defer srv.Close()
+
+	ev := model.AlertEvent{
+		ID:             "ALT-TEST",
+		RuleName:       "线路高带宽利用率告警",
+		Type:           "BANDWIDTH_UTILIZATION",
+		Severity:       SeverityCritical,
+		Status:         "OPEN",
+		DeviceName:     "FG-200F",
+		ExporterIP:     "10.23.251.238",
+		IfName:         "port1 (WAN1)",
+		MetricValue:    92.3,
+		ThresholdValue: 85,
+		Unit:           "%",
+		Description:    "WAN1 利用率达 92.3%",
+		LastSeen:       "2026-12-18 14:15:00",
+		HitCount:       1,
+		TopInternalIPs: []model.TopInternalIPItem{
+			{IP: "10.40.6.86", Hostname: "build-srv01", SubnetName: "研发网段", FormattedRate: "620.50 Mbps", SharePct: 68.4, TopPeersSummary: "-> 52.114.209.200:443"},
+		},
+	}
+
+	// 1. WeCom channel
+	err := SendWebhookNotification(context.Background(), model.NotifySettings{
+		Enabled:    true,
+		Channel:    "wecom",
+		WebhookURL: srv.URL,
+	}, ev, false)
+	if err != nil {
+		t.Fatalf("wecom webhook failed: %v", err)
+	}
+	if receivedBody["msgtype"] != "markdown" {
+		t.Fatalf("expected wecom markdown payload, got %+v", receivedBody)
+	}
+	mdMap := receivedBody["markdown"].(map[string]interface{})
+	if !strings.Contains(mdMap["content"].(string), "10.40.6.86") {
+		t.Fatalf("expected top internal IP in wecom markdown: %s", mdMap["content"])
+	}
+
+	// 2. Generic webhook with Bearer secret
+	receivedBody = nil
+	err = SendWebhookNotification(context.Background(), model.NotifySettings{
+		Enabled:       true,
+		Channel:       "webhook",
+		WebhookURL:    srv.URL,
+		WebhookSecret: "tok-123",
+	}, ev, true)
+	if err != nil {
+		t.Fatalf("generic webhook failed: %v", err)
+	}
+	if receivedAuth != "Bearer tok-123" || receivedBody["event_type"] != "alert.resolved" {
+		t.Fatalf("unexpected generic webhook auth/payload: auth=%q body=%+v", receivedAuth, receivedBody)
+	}
+}
+
+func TestResolveClearedEvents_LocalTimezone(t *testing.T) {
+	e := NewEngine(nil, nil, "")
+	now := time.Now()
+	e.eventsByKey["stale"] = &model.AlertEvent{
+		ID:       "ALT-STALE",
+		DedupKey: "stale",
+		Status:   "OPEN",
+		Title:    "Old Stale Alert",
+		LastSeen: now.Add(-60 * time.Second).Format("2006-01-02 15:04:05"),
+	}
+	e.eventsByKey["fresh"] = &model.AlertEvent{
+		ID:       "ALT-FRESH",
+		DedupKey: "fresh",
+		Status:   "OPEN",
+		Title:    "Fresh Grace Alert",
+		LastSeen: now.Add(-10 * time.Second).Format("2006-01-02 15:04:05"),
+	}
+
+	e.resolveClearedEvents(context.Background(), map[string]bool{})
+
+	sum := e.GetAlertSummary("ALL")
+	if sum.ResolvedCount != 1 || sum.TotalActive != 1 {
+		t.Fatalf("expected 1 stale resolved and 1 fresh remaining active in grace period, got %+v", sum)
+	}
+}
+
+func startMockSMTPServer(t *testing.T) (host string, port int, getCaptured func() (rcpts []string, body string), closeFn func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to start mock SMTP: %v", err)
+	}
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	var mu sync.Mutex
+	var rcpts []string
+	var dataBuf strings.Builder
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				_, _ = c.Write([]byte("220 mock.smtp ESMTP ready\r\n"))
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					trimmed := strings.TrimSpace(line)
+					upper := strings.ToUpper(trimmed)
+					switch {
+					case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
+						_, _ = c.Write([]byte("250-mock.smtp\r\n250 OK\r\n"))
+					case strings.HasPrefix(upper, "MAIL FROM:"):
+						_, _ = c.Write([]byte("250 OK\r\n"))
+					case strings.HasPrefix(upper, "RCPT TO:"):
+						mu.Lock()
+						rcpts = append(rcpts, trimmed)
+						mu.Unlock()
+						_, _ = c.Write([]byte("250 OK\r\n"))
+					case upper == "DATA":
+						_, _ = c.Write([]byte("354 Start mail input\r\n"))
+						for {
+							dl, derr := r.ReadString('\n')
+							if derr != nil {
+								return
+							}
+							if strings.TrimSpace(dl) == "." {
+								break
+							}
+							mu.Lock()
+							dataBuf.WriteString(dl)
+							mu.Unlock()
+						}
+						_, _ = c.Write([]byte("250 Queued\r\n"))
+					case upper == "QUIT":
+						_, _ = c.Write([]byte("221 Bye\r\n"))
+						return
+					default:
+						_, _ = c.Write([]byte("250 OK\r\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	return "127.0.0.1", tcpAddr.Port, func() ([]string, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := make([]string, len(rcpts))
+		copy(cp, rcpts)
+		return cp, dataBuf.String()
+	}, func() {
+		_ = ln.Close()
+		wg.Wait()
+	}
+}
+
+func TestSendEmailNotification_LocalSMTP(t *testing.T) {
+	host, port, getCaptured, closeFn := startMockSMTPServer(t)
+	defer closeFn()
+
+	ev := model.AlertEvent{
+		ID:             "ALT-MAIL-1",
+		RuleName:       "出口带宽超限",
+		Type:           "BANDWIDTH_UTILIZATION",
+		Severity:       SeverityCritical,
+		Status:         "OPEN",
+		DeviceName:     "Core-FW-01",
+		ExporterIP:     "10.3.255.254",
+		IfName:         "port11",
+		Title:          "出口带宽告警 <script>alert(1)</script>",
+		Description:    "利用率 91.5%",
+		MetricValue:    91.5,
+		ThresholdValue: 85,
+		Unit:           "%",
+		LastSeen:       "2026-12-21 10:00:00",
+		HitCount:       2,
+		TopInternalIPs: []model.TopInternalIPItem{
+			{IP: "10.40.6.86", Hostname: "eda01", SubnetName: "研发网段", FormattedRate: "450.20 Mbps", SharePct: 52.3},
+		},
+	}
+
+	err := SendEmailNotification(context.Background(), model.NotifySettings{
+		EmailEnabled: true,
+		SMTPHost:     host,
+		SMTPPort:     port,
+		SMTPTLS:      "none",
+		SMTPFrom:     "netflow@example.com",
+		EmailTo:      "ops@example.com; noc@example.com, ops@example.com",
+	}, ev, false)
+	if err != nil {
+		t.Fatalf("SendEmailNotification failed: %v", err)
+	}
+
+	rcpts, raw := getCaptured()
+	if len(rcpts) != 2 {
+		t.Fatalf("expected 2 deduplicated recipients, got %v", rcpts)
+	}
+	parts := strings.SplitN(raw, "\r\n\r\n", 2)
+	if len(parts) != 2 {
+		t.Fatalf("expected RFC 2822 header/body separator, got:\n%s", raw)
+	}
+	headers, body := parts[0], parts[1]
+	if !strings.Contains(headers, "Subject: =?utf-8?q?") {
+		t.Fatalf("expected RFC 2047 UTF-8 encoded subject, got:\n%s", headers)
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") || !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("expected HTML escaping of malicious script tag in body, got:\n%s", body)
+	}
+	if !strings.Contains(body, "10.40.6.86") || !strings.Contains(body, "450.20 Mbps") {
+		t.Fatalf("expected top internal IP details in HTML body, got:\n%s", body)
+	}
+
+	if err := SendEmailNotification(context.Background(), model.NotifySettings{
+		EmailEnabled: true,
+		SMTPHost:     host,
+		SMTPPort:     port,
+		SMTPTLS:      "none",
+		SMTPFrom:     "netflow@example.com",
+		EmailTo:      "not-an-email",
+	}, ev, false); err == nil {
+		t.Fatal("expected error for invalid recipient address")
+	}
+}
+
+func TestSelectSMTPAuth_UnencryptedRelayAndStrictTLS(t *testing.T) {
+	// tlsMode="none" allows non-localhost AUTH PLAIN (e.g. internal relays without STARTTLS)
+	plainAuth := selectSMTPAuth("none", "svc@example.com", "secret", "198.51.100.10")
+	mech, resp, err := plainAuth.Start(&smtp.ServerInfo{Name: "198.51.100.10", TLS: false, Auth: []string{"PLAIN", "LOGIN"}})
+	if err != nil {
+		t.Fatalf("expected PLAIN auth to work in tls_mode=none, got: %v", err)
+	}
+	if mech != "PLAIN" || string(resp) != "\x00svc@example.com\x00secret" {
+		t.Fatalf("unexpected PLAIN payload: mech=%q resp=%q", mech, string(resp))
+	}
+
+	// tlsMode="none" also handles LOGIN-only relays
+	loginAuth := selectSMTPAuth("none", "svc@example.com", "secret", "198.51.100.10")
+	mech, resp, err = loginAuth.Start(&smtp.ServerInfo{Name: "198.51.100.10", TLS: false, Auth: []string{"LOGIN"}})
+	if err != nil || mech != "LOGIN" || resp != nil {
+		t.Fatalf("unexpected LOGIN Start result: mech=%q resp=%v err=%v", mech, resp, err)
+	}
+	if u, err := loginAuth.Next([]byte("Username:"), true); err != nil || string(u) != "svc@example.com" {
+		t.Fatalf("unexpected LOGIN username response: %q err=%v", string(u), err)
+	}
+	if p, err := loginAuth.Next([]byte("Password:"), true); err != nil || string(p) != "secret" {
+		t.Fatalf("unexpected LOGIN password response: %q err=%v", string(p), err)
+	}
+
+	// tlsMode="starttls"/"ssl" must still reject unencrypted non-localhost connections via stdlib smtp.PlainAuth
+	strictAuth := selectSMTPAuth("starttls", "svc@example.com", "secret", "198.51.100.10")
+	if _, _, err := strictAuth.Start(&smtp.ServerInfo{Name: "198.51.100.10", TLS: false, Auth: []string{"PLAIN"}}); err == nil {
+		t.Fatal("expected starttls mode to reject unencrypted non-localhost auth")
+	}
+}
+
+func TestSendAlertNotifications_WebhookAndEmailParallel(t *testing.T) {
+	var webhookHit bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	host, port, getCaptured, closeFn := startMockSMTPServer(t)
+	defer closeFn()
+
+	cfg := model.NotifySettings{
+		Enabled:      true,
+		Channel:      "webhook",
+		WebhookURL:   srv.URL,
+		EmailEnabled: true,
+		SMTPHost:     host,
+		SMTPPort:     port,
+		SMTPTLS:      "none",
+		SMTPFrom:     "netflow@example.com",
+		EmailTo:      "oncall@example.com",
+	}
+	if !HasActiveChannel(cfg) {
+		t.Fatal("expected HasActiveChannel=true")
+	}
+	err := SendAlertNotifications(context.Background(), cfg, model.AlertEvent{
+		ID:       "ALT-BOTH",
+		Title:    "双渠道告警测试",
+		Severity: SeverityHigh,
+		Status:   "OPEN",
+		LastSeen: "2026-12-21 10:05:00",
+	}, true)
+	if err != nil {
+		t.Fatalf("SendAlertNotifications failed: %v", err)
+	}
+	rcpts, raw := getCaptured()
+	if !webhookHit || len(rcpts) != 1 || !strings.Contains(raw, "#059669") {
+		t.Fatalf("expected both webhook and green recovery email sent: webhookHit=%v rcpts=%v", webhookHit, rcpts)
+	}
+}

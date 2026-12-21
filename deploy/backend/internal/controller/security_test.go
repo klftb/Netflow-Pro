@@ -40,6 +40,10 @@ func setupSecurityTestRouter(t *testing.T) (*gin.Engine, *librenms.Client, *netb
 	r.Use(middleware.JWTAuthMiddleware())
 	ctrl := NewConfigController(nil, nil, libre, nil, nb, ldapCli, nil, nil, nil)
 	ctrl.RegisterRoutes(r)
+	tCtrl := NewTrafficController(nil, nil, libre, nil, nb, nil)
+	tCtrl.RegisterRoutes(r)
+	gCtrl := NewGovernanceController(nil)
+	gCtrl.RegisterRoutes(r)
 
 	adminTok, _, err := auth.GenerateToken(&model.SystemUser{Username: "admin", Role: "admin", AuthType: "local"})
 	if err != nil {
@@ -81,6 +85,16 @@ func TestRBAC_ViewerBlockedFromAdminRoutes(t *testing.T) {
 		{http.MethodPost, "/api/v1/config/librenms/test"},
 		{http.MethodPost, "/api/v1/config/business-groups"},
 		{http.MethodDelete, "/api/v1/config/ip-hosts/192.0.2.1"},
+		{http.MethodGet, "/api/v1/config/notify-settings"},
+		{http.MethodPost, "/api/v1/config/notify-settings"},
+		{http.MethodPost, "/api/v1/config/notify-settings/test"},
+		{http.MethodGet, "/api/v1/config/audit-logs"},
+		{http.MethodPost, "/api/v1/reports/billing/push"},
+		{http.MethodPost, "/api/v1/reports/billing/schedule"},
+		{http.MethodPost, "/api/v1/alerts/ALT-1/status"},
+		{http.MethodPost, "/api/v1/alerts/rules"},
+		{http.MethodDelete, "/api/v1/alerts/rules/RULE-1"},
+		{http.MethodPost, "/api/v1/alerts/evaluate"},
 	}
 
 	for _, tc := range adminCases {
@@ -156,5 +170,51 @@ func TestApiSettings_SecretMaskingAndPreserve(t *testing.T) {
 	r.ServeHTTP(wTest, reqTest)
 	if wTest.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 rejecting masked token sent to altered URL, got %d (%s)", wTest.Code, wTest.Body.String())
+	}
+}
+
+func TestSaveUserAccount_PasswordHardening(t *testing.T) {
+	r, _, _, _, adminTok, _ := setupSecurityTestRouter(t)
+
+	// Empty password on new local user MUST be rejected (no silent fallback to "admin")
+	reqEmpty := httptest.NewRequest(http.MethodPost, "/api/v1/config/users", bytes.NewBufferString(`{"username":"newviewer","role":"viewer","auth_type":"local","password":""}`))
+	reqEmpty.Header.Set("Authorization", "Bearer "+adminTok)
+	reqEmpty.Header.Set("Content-Type", "application/json")
+	wEmpty := httptest.NewRecorder()
+	r.ServeHTTP(wEmpty, reqEmpty)
+	if wEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting empty password on new local user, got %d (%s)", wEmpty.Code, wEmpty.Body.String())
+	}
+
+	// Short password (<8 chars) MUST be rejected
+	reqShort := httptest.NewRequest(http.MethodPost, "/api/v1/config/users", bytes.NewBufferString(`{"username":"newviewer","role":"viewer","auth_type":"local","password":"123456"}`))
+	reqShort.Header.Set("Authorization", "Bearer "+adminTok)
+	reqShort.Header.Set("Content-Type", "application/json")
+	wShort := httptest.NewRecorder()
+	r.ServeHTTP(wShort, reqShort)
+	if wShort.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting weak <8-char password, got %d (%s)", wShort.Code, wShort.Body.String())
+	}
+
+	// Opting into generate_password MUST generate a strong non-empty password
+	reqGen := httptest.NewRequest(http.MethodPost, "/api/v1/config/users", bytes.NewBufferString(`{"username":"newviewer","role":"viewer","auth_type":"local","generate_password":true}`))
+	reqGen.Header.Set("Authorization", "Bearer "+adminTok)
+	reqGen.Header.Set("Content-Type", "application/json")
+	wGen := httptest.NewRecorder()
+	r.ServeHTTP(wGen, reqGen)
+	if wGen.Code != http.StatusOK {
+		t.Fatalf("expected 200 when generate_password=true, got %d (%s)", wGen.Code, wGen.Body.String())
+	}
+	var genEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			GeneratedPassword string `json:"generated_password"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wGen.Body.Bytes(), &genEnv); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if len(genEnv.Data.GeneratedPassword) < 12 || genEnv.Data.GeneratedPassword == "admin" {
+		t.Fatalf("expected strong random generated_password, got %q", genEnv.Data.GeneratedPassword)
 	}
 }

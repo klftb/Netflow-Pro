@@ -1,7 +1,9 @@
-# NetFlow Pro 流量智能分析平台 - Rocky Linux 8.10 部署与安装手册 (v1.4 正式发布版)
+# NetFlow Pro 流量智能分析平台 - Rocky Linux 8.10 部署与安装手册 (v2.1 正式版)
 
-> **发布版本**: `v1.4` | **更新日期**: `2026-12-16`  
-> **核心改进**: 包含最小暴露面安全隔离（ClickHouse `8123/9000` 与 Kafka `9092` 收敛仅 `127.0.0.1` 监听）、RBAC 管理员越权防护与 API 密钥掩码脱敏、随机持久化 `JWT_SECRET`、HTTP 安全响应头（`CSP` / `X-Frame-Options`）与同源 CORS 收紧、ClickHouse SQL 参数化与 IP/CIDR 白名单校验、前端 `escapeHtml` XSS 转义、Go `1.26.12` 安全依赖升级及 Nginx 443 HTTPS 反代模板，并完整保留长连接平摊算法与 7/30 天大跨度性能优化。
+> **发布版本**: `v2.1` | **更新日期**: `2026-12-21`  
+> **核心改进**:  
+> - **v2.1 体验优化、性能修复与同步升级**: 趋势图 CIDR 超网折叠优化（SQL 体积缩减 96%，24h 单设备从超时恢复至 ~1.2s）+ 单次 `timeSlots` 计算 + `rows.Err()` 透传；趋势图支持横向框选时间联动刷新桑基图与 TopN；TopN「对象 / 标识」完整双行展示且下钻 IP 透传时间窗口与设备过滤；告警新增 SMTP 邮件告警通道（支持 `none` 内网中继 `PLAIN/LOGIN` 及 `starttls`/`ssl` 严格 TLS 校验）与规则一键开启/关闭开关；修复侧边栏折叠文字溢出与 ECharts Y 轴标签裁剪；LibreNMS 设备名/接口备注 (`ifAlias`) 同步防覆写与 `init_clickhouse.sql` 幂等保护；NetBox 4.x `scope`/`vrf` 兼容 + `?fields=` / `?last_updated__gte=` 增量游标同步 + `/core/object-changes/` 删除对账 + `subnets-summary` 30s 内存 TTL 缓存（增量同步 ~168ms、缓存读取 ~5ms）。
+> - **v2.0 性能规模化与企业级治理 (Phase 2 + Phase 3)**: 设备总览后台 Worker Pool 并发缓存（8 Worker + `flows_5m`），Kafka 3.7 KRaft 削峰缓冲闭环，CIDR 精准内网判别、TopN 源/目的/会话对切换、动态 `app_mapping` 下拉、五元组真分页 + CSV 导出 + 值守自动刷新 + 基线对比曲线；Vue 3 + Vite 全模块离线前端经 Go `embed.FS` 内嵌单二进制发布（零外部 CDN + `'self'` CSP），RBAC 视图隔离与强密码策略，`ntopng.audit_logs` 操作审计与行级数据分权，NetBox 部门/Site 联动 95 峰值计费报表（CSV/HTML/PDF 导出及 Webhook 定时推送）。
 
 ---
 
@@ -52,25 +54,29 @@
 deploy/
 ├── install_rocky8.sh          # Rocky Linux 8.10 一键全自动安全部署脚本
 ├── build_backend.sh           # 目标机后端源码热编译、单测校验与平滑重启脚本 (CGO_ENABLED=0)
+├── upgrade_phase1.sh          # 第一阶段（采样校准/实用告警/IP画像）热升级脚本
+├── upgrade_phase2.sh          # 第二阶段（Worker缓存/Kafka闭环/真分页CSV）热升级脚本
+├── upgrade_phase3.sh          # 第三阶段（RBAC/审计/95计费/embed.FS零外链）热升级脚本
 ├── docker-compose.yml         # Kafka 3.7.0 (KRaft模式) 编排配置 (强制 127.0.0.1:9092 监听)
 ├── README.md                  # 本操作指南
 ├── ISSUE_RESOLUTION.md        # 核心运维、性能优化与安全加固排障手册
-├── backend/                   # 完整 Go 1.26.12 后端源码与安全单元测试 (供本地直接纯静态编译)
+├── backend/                   # 完整 Go 后端源码（含 cmd/server/dist 嵌入式 Vite 静态前端产物）
 ├── bin/
 │   └── .gitkeep               # 编译产物目录 (执行 build_backend.sh 或 install_rocky8.sh 后生成 flow-server)
 ├── config/
 │   └── default_test_config.json # 内置默认测试配置文件 (含账号管理、SNMP/API、IPAM地址配置)
 ├── frontend/
-│   └── index.html             # NetFlow Pro v1.4 脱敏加固单页前端文件
+│   └── index.html             # 历史兼容回退入口（主界面已由 frontend-app/ 构建并内嵌于后端二进制）
 ├── nginx/
 │   └── netflow-pro.conf       # Nginx 443 HTTPS 反向代理与安全响应头标准配置模板
 ├── collector/
-│   └── flow_collector.py      # Python NetFlow/IPFIX 解码与 ClickHouse 高速写入网桥
+│   ├── flow_collector.py      # Python NetFlow/sFlow/IPFIX 解码与 Kafka/ClickHouse 网桥
+│   └── test_flow_collector.py # 采集器协议采样率与 Kafka 重试单元测试
 ├── sql/
-│   └── init_clickhouse.sql    # ClickHouse 完整建表、物化视图与字典初始数据 SQL
+│   └── init_clickhouse.sql    # ClickHouse 完整建表、物化视图、审计日志表与迁移 DDL SQL
 └── systemd/
-    ├── flow-backend.service   # 后端 API 服务的 systemd 守护进程单元 (支持 JWT_SECRET / LISTEN_HOST)
-    └── flow-collector.service # 流量采集网桥的 systemd 守护进程单元 (含无限重试保护)
+    ├── flow-backend.service   # 后端 API 服务的 systemd 守护进程单元 (支持 Kafka/JWT_SECRET/LISTEN_HOST)
+    └── flow-collector.service # 流量采集网桥的 systemd 守护进程单元 (支持 --kafka-brokers 127.0.0.1:9092)
 ```
 
 ---
@@ -742,7 +748,60 @@ firewall-cmd --reload
 nginx -t && systemctl enable --now nginx
 ```
 
+---
 
+## 十五、v2.0（阶段二 & 阶段三）升级指南与前端离线构建
 
+### 1. 前端 Vite 工程离线重构与后端内嵌
+前端工程位于根目录 `frontend-app/`（Vue 3 + Bootstrap 5 + FontAwesome 6 + ECharts 5），打包产物直接输出至 `backend/cmd/server/dist/` 并通过 Go `embed.FS` 嵌入单二进制 `flow-server`：
+```powershell
+# 在带 Node.js (v20/v22+) 的构建机上重新打包离线静态资源：
+cd d:\nTop\frontend-app
+npm install
+npm run build   # 输出至 ../backend/cmd/server/dist/，离线 FontAwesome .woff2/.ttf 与 JS/CSS 全部本地化
+```
 
+### 2. Rocky Linux 8 线上热升级（阶段二 / 三）
+```bash
+# 解压包含最新 backend/cmd/server/dist/ 的部署包并执行阶段三全自动校验升级：
+tar -xzf /tmp/netflow_pro_phase3_deploy.tar.gz -C /root/deploy_phase3
+bash /root/deploy_phase3/upgrade_phase3.sh
+```
+
+`upgrade_phase3.sh` 将自动完成：
+1. 自动备份旧版二进制、前端及 systemd 单元到 `/opt/flow-backend/backup/phase3_<timestamp>`；
+2. 执行 `test_flow_collector.py` 单元测试及 `init_clickhouse.sql`（自动创建 `ntopng.audit_logs` 并增量扩展 `system_users.allowed_exporters`/`allowed_subnets` 与 `business_groups.site`/`tenant`/`role`）；
+3. 运行 Go 10 大核心包全量无缓存单测（`cmd/server`、`internal/auth`、`internal/controller`、`internal/repository`、`internal/alert`、`internal/system`、`internal/ingest`、`internal/syncer`、`internal/billing`、`internal/netbox`）并编译纯静态 `flow-server`；
+4. 验证 `/` 与 `/assets/index-*.js`、`/assets/index-*.css` 返回 HTTP 200 且 `Content-Security-Policy` 已收紧为纯内网 `'self'`（无外网 CDN 依赖）。
+
+---
+
+## 十六、版本变更说明（v2.0 与 v2.1）
+
+### v2.1（2026-12-21）
+#### 新增功能
+- **告警 SMTP 邮件通知**：支持与 Webhook 并行推送告警触发/恢复 HTML 卡片（含 Top 3 内网 IP 归因、RFC 2047 UTF-8 主题及 XSS 转义），支持 `none`（仅内网中继明文 `AUTH PLAIN/LOGIN`）、`starttls`、`ssl` 三种模式。
+- **告警策略一键开关**：规则列表与编辑框均增加启用/关闭切换开关（`POST /api/v1/alerts/rules` 实时持久化并热重载告警引擎），内置规则禁用删除按钮避免误删。
+- **趋势图横向框选联动**：Global Overview 双向吞吐趋势图支持鼠标横向拖动框选时段，自动同步顶栏自定义时间窗口并联动刷新趋势图、TopN 与桑基图，支持一键「清除框选」恢复预设窗口。
+- **NetBox 增量同步与删除对账**：支持 `?fields=` 字段裁剪、`?last_updated__gte=` 增量游标持久化、NetBox 4.x `/core/object-changes/?action=delete` 删除对账（兼容 3.x `404` 降级）与 `POST /api/v1/config/netbox/sync/now?mode=delta|full`，每 15 分钟增量巡检、每 24 小时全量兜底；前端新增「增量同步 NetBox / 全量对账」双按钮。
+- **LibreNMS 接口备注同步增强**：设备接口列表新增 `ifAlias` 备注列与检索支持，按 `device_id` 拉取接口且失败时不覆写已有设备/接口名称。
+
+#### 性能优化与 Bug 修复
+- **趋势查询超时与 OOM 修复**：`buildInternalIPPredicate` 增加 IPv4 CIDR 超网包含折叠，避免大量 NetBox 网段展开成巨型 SQL；`flows_raw` 分支改为单次 `timeSlots` 计算；`QueryTrafficTrend` / `QueryTopN` / `QuerySankey` 补充 `rows.Err()` 检查，防止超时被静默吞为 HTTP `200` 空数据；前端 3 张图表改为各自返回即独立渲染。
+- **TopN 与 IP 排查对齐修复**：移除 TopN「对象 / 标识」固定截断宽度，改为双行完整展示；点击 IP 下钻时透传大屏时间窗口（含自定义框选时段）与设备筛选条件，默认窗口改为 `24h`，消除与榜单总量不一致的问题。
+- **NetBox 4.x 前缀与汇总性能优化**：`FetchPrefixes` 兼容 NetBox 4.x `scope`（`dcim.site`）与 `vrf` 字段；`UpsertNetboxBusinessGroups` 改为 `PrepareBatch` 批量写入；`GetSubnetsSummary` 改用单趟 IP 聚合 + 内存 CIDR 匹配并增加 30s TTL 缓存（变更/同步后主动失效）；`BatchSaveIPHosts` 多批写入仅末尾 `OPTIMIZE TABLE` 一次。
+- **界面与数据库幂等修复**：修复侧边栏折叠后因 Bootstrap `.d-flex` `!important` 覆盖 `v-show` 导致残留文字的问题；修复 ECharts Y 轴左侧标签裁剪并动态适配时间轴格式；修复 `GetDeviceInterfaces` 查询超时（切至近 7 天 `flows_5m`）；`init_clickhouse.sql` 种子数据增加空表守卫，`upgrade_phase3.sh` 改为纯幂等 DDL，防止升级覆盖线上配置。
+
+### v2.0（2026-12-18，阶段二 & 阶段三）
+#### 性能规模化（阶段二）
+- **设备总览异步并发缓存**：后台 8 Worker Pool 定时刷新缓存（20s TTL），24h 流量切换至 `flows_5m`，大幅降低首屏耗时并隔离 LibreNMS 慢响应。
+- **Kafka 削峰解耦闭环**：`flow_collector.py` 支持 `--kafka-brokers` 生产，Go 后端内置轻量 Kafka Consumer Worker 批量异步入库 ClickHouse。
+- **流量分析维度补全**：淘汰字符串前缀内网猜测，联动 `business_groups` CIDR；TopN IP 维度支持源 IP / 目的 IP / 会话对切换；应用过滤动态读取 `app_mapping`。
+- **真分页、CSV 导出与基线对比**：会话明细与 IP 画像支持真分页、排序、CSV 导出，顶栏增加自动轮询开关，趋势图支持叠加昨日/上周同期基线曲线。
+
+#### 企业级治理与前端工程化（阶段三）
+- **RBAC 视图隔离与密码加固**：前端按角色隐藏高危管理/运维入口，区分本地 viewer 与 LDAP 域用户，禁止新建账号默认空密码。
+- **操作审计与行级数据分权**：新增 `ntopng.audit_logs` 记录关键管理操作，支持按授权设备/网段隔离数据视野。
+- **NetBox 部门联动与 95 峰值计费报表**：支持按部门/机房生成日/周/月 95 峰值报表，支持 CSV/HTML/PDF（含中文字体）导出及定时 Webhook 推送。
+- **纯内网离线前端**：拆分单文件 HTML 为独立 Vue 3 + Vite 模块工程，内置 Bootstrap 5 / ECharts 5 / FontAwesome 6 静态资源，经 Go `embed.FS` 嵌入单二进制发布，CSP 收紧为纯内网 `'self'`，零外部 CDN 请求。
 

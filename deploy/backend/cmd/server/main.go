@@ -11,7 +11,9 @@ import (
 
 	"flow-analytics-backend/internal/alert"
 	"flow-analytics-backend/internal/auth"
+	"flow-analytics-backend/internal/billing"
 	"flow-analytics-backend/internal/controller"
+	"flow-analytics-backend/internal/ingest"
 	"flow-analytics-backend/internal/librenms"
 	"flow-analytics-backend/internal/middleware"
 	"flow-analytics-backend/internal/model"
@@ -30,7 +32,7 @@ func securityHeadersMiddleware() gin.HandlerFunc {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
 		c.Header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
-		c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net data:; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
+		c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
 		c.Next()
 	}
 }
@@ -74,6 +76,9 @@ func main() {
 	chDB := flag.String("ch-db", "ntopng", "ClickHouse Database")
 	chUser := flag.String("ch-user", "default", "ClickHouse Username")
 	chPass := flag.String("ch-pass", "", "ClickHouse Password")
+	kafkaBrokers := flag.String("kafka-brokers", "", "Comma-separated Kafka broker addresses (e.g. 127.0.0.1:9092)")
+	kafkaTopic := flag.String("kafka-topic", "netflow-raw", "Kafka topic for flow ingestion")
+	kafkaGroup := flag.String("kafka-group", "flow-backend-clickhouse-ingestor", "Kafka consumer group ID")
 	flag.Parse()
 
 	if envHost := os.Getenv("LISTEN_HOST"); envHost != "" {
@@ -84,6 +89,15 @@ func main() {
 	}
 	if envAddr := os.Getenv("CLICKHOUSE_ADDR"); envAddr != "" {
 		*chAddr = envAddr
+	}
+	if envKB := os.Getenv("KAFKA_BROKERS"); envKB != "" {
+		*kafkaBrokers = envKB
+	}
+	if envKT := os.Getenv("KAFKA_TOPIC"); envKT != "" {
+		*kafkaTopic = envKT
+	}
+	if envKG := os.Getenv("KAFKA_GROUP"); envKG != "" {
+		*kafkaGroup = envKG
 	}
 
 	auth.InitJWTSecret()
@@ -102,14 +116,6 @@ func main() {
 		log.Printf("[WARN] Failed to ensure config tables: %v", err)
 	}
 	initCancel()
-
-	// Initialize and Start NBA Alert Engine
-	alertFile := "/opt/flow-backend/alert_output.json"
-	if _, err := os.Stat("/opt/flow-backend"); os.IsNotExist(err) {
-		alertFile = "alert_output.json"
-	}
-	alertEngine := alert.NewEngine(repo.GetConn(), alertFile)
-	alertEngine.Start()
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.Default()
@@ -174,6 +180,7 @@ func main() {
 	// Initialize Auth Service & Controller
 	authService := auth.NewAuthService(repo, ldapClient)
 	authCtrl := controller.NewAuthController(authService)
+	authCtrl.SetRepo(repo)
 	authCtrl.RegisterRoutes(r)
 
 	// Initialize IPResolver & NetBox Syncer
@@ -181,38 +188,65 @@ func main() {
 	netboxSyncer := syncer.NewNetboxSyncer(repo, netboxClient, ipResolver)
 	netboxSyncer.Start(context.Background())
 
+	// Initialize and Start Practical Alert Engine (after IPResolver warm-up for internal IP attribution)
+	alertFile := "/opt/flow-backend/alert_output.json"
+	if _, err := os.Stat("/opt/flow-backend"); os.IsNotExist(err) {
+		alertFile = "alert_output.json"
+	}
+	alertEngine := alert.NewEngine(repo, ipResolver, alertFile)
+	alertEngine.Start()
+
 	// Initialize and Start Auto-Discovery and LibreNMS Syncer Engine (scans every 30s)
 	syncerEngine := syncer.NewAutoDiscoverSyncer(repo, libreClient, 30*time.Second)
 	syncerEngine.Start()
 
+	// Initialize and Start Async Worker-Pool Device Overview Cache (20s TTL, 8 LibreNMS workers)
+	overviewCache := syncer.NewDeviceOverviewCache(repo.QueryDeviceOverview, libreClient, 20*time.Second, 8)
+	overviewCache.Start()
+
 	trafficCtrl := controller.NewTrafficController(repo, alertEngine, libreClient, syncerEngine, netboxClient, ipResolver)
+	trafficCtrl.SetOverviewCache(overviewCache)
 	trafficCtrl.RegisterRoutes(r)
 
 	// Initialize System Manager (services status, restart, one-click inspection)
 	sysMgr := system.NewManager(repo, libreClient, netboxClient, ldapClient)
 
+	// Start Kafka Consumer Worker for buffered ClickHouse ingestion if brokers are configured
+	if strings.TrimSpace(*kafkaBrokers) != "" {
+		brokers := strings.Split(*kafkaBrokers, ",")
+		kafkaConsumer := ingest.NewKafkaClickHouseConsumer(brokers, *kafkaTopic, *kafkaGroup, repo)
+		kafkaConsumer.Start()
+		sysMgr.SetIngestStatsProvider(kafkaConsumer.Stats)
+		log.Printf("[*] Kafka Consumer Worker enabled (brokers=%v, topic=%s, group=%s)", brokers, *kafkaTopic, *kafkaGroup)
+	}
+
 	configCtrl := controller.NewConfigController(repo, alertEngine, libreClient, syncerEngine, netboxClient, ldapClient, netboxSyncer, ipResolver, sysMgr)
+	configCtrl.SetOverviewCache(overviewCache)
 	configCtrl.RegisterRoutes(r)
 
-	// Serve Frontend Dashboard with No-Cache header for index.html
-	serveIndex := func(filePath string) gin.HandlerFunc {
-		return func(c *gin.Context) {
-			c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
-			c.Header("Pragma", "no-cache")
-			c.Header("Expires", "0")
-			c.File(filePath)
-		}
-	}
+	govCtrl := controller.NewGovernanceController(repo)
+	govCtrl.RegisterRoutes(r)
 
-	indexPath := "frontend/index.html"
-	staticDir := "frontend"
-	if _, err := os.Stat(indexPath); err != nil {
-		indexPath = "/opt/flow-backend/frontend/index.html"
-		staticDir = "/opt/flow-backend/frontend"
+	billingSched := billing.NewBillingScheduler(repo)
+	billingSched.Start()
+
+	// Serve Vite-built Offline Frontend Bundle via Go embed.FS (Zero external CDN)
+	if err := registerEmbeddedFrontend(r); err != nil {
+		log.Printf("[!] Failed to mount embedded frontend dist: %v, falling back to filesystem", err)
+		indexPath := "frontend/index.html"
+		staticDir := "frontend"
+		if _, statErr := os.Stat(indexPath); statErr != nil {
+			indexPath = "/opt/flow-backend/frontend/index.html"
+			staticDir = "/opt/flow-backend/frontend"
+		}
+		serveFallback := func(c *gin.Context) {
+			c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
+			c.File(indexPath)
+		}
+		r.GET("/", serveFallback)
+		r.HEAD("/", serveFallback)
+		r.Static("/frontend", staticDir)
 	}
-	r.GET("/", serveIndex(indexPath))
-	r.HEAD("/", serveIndex(indexPath))
-	r.Static("/frontend", staticDir)
 
 	addr := fmt.Sprintf("%s:%s", *listenHost, *port)
 	log.Printf("[+] RESTful API listening on http://%s", addr)
