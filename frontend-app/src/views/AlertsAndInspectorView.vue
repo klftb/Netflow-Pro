@@ -10,13 +10,19 @@
           <i class="fas fa-search-location me-1"></i>内网 IP 流量排查 (Top Offender Trace)
         </button>
         <button v-if="store.isAdmin.value" class="btn" :class="subTab === 'rules' ? 'btn-primary' : 'btn-outline-secondary'" @click="subTab = 'rules'; loadRulesAndNotify()">
-          <i class="fas fa-sliders-h me-1"></i>告警规则与 Webhook 通知
+          <i class="fas fa-sliders-h me-1"></i>告警规则与 Webhook
+        </button>
+        <button class="btn" :class="subTab === 'email_center' ? 'btn-primary' : 'btn-outline-secondary'" @click="subTab = 'email_center'">
+          <i class="fas fa-envelope-open-text me-1"></i>邮件告警中心
         </button>
       </div>
     </div>
 
+    <!-- Email Alert Center (6 Dedicated Management Pages) -->
+    <EmailCenterView v-if="subTab === 'email_center'" />
+
     <!-- 1. Alerts Events -->
-    <div v-if="subTab === 'events'" class="d-flex flex-column gap-3">
+    <div v-else-if="subTab === 'events'" class="d-flex flex-column gap-3">
       <div class="row g-3">
         <div class="col-6 col-md-3">
           <div class="glass-card">
@@ -613,61 +619,18 @@
             </div>
           </div>
 
-          <!-- SMTP Email Channel -->
-          <div class="p-2 rounded" style="background: var(--bg-body); border: 1px solid var(--border-color);">
-            <div class="form-check form-switch mb-2">
-              <input id="chkEmailEnable" v-model="notifySettings.email_enabled" class="form-check-input" type="checkbox" />
-              <label class="form-check-label small fw-bold" for="chkEmailEnable"><i class="fas fa-envelope text-warning me-1"></i>启用 SMTP 邮件告警</label>
-            </div>
-            <div class="row g-2">
-              <div class="col-8">
-                <label class="form-label small fw-bold text-muted-custom mb-1">SMTP 服务器</label>
-                <input v-model.trim="notifySettings.smtp_host" type="text" class="form-control form-control-sm font-monospace" placeholder="mail.example.com" />
-              </div>
-              <div class="col-4">
-                <label class="form-label small fw-bold text-muted-custom mb-1">端口</label>
-                <input v-model.number="notifySettings.smtp_port" type="number" min="1" max="65535" class="form-control form-control-sm font-monospace" placeholder="587" />
-              </div>
-              <div class="col-12">
-                <label class="form-label small fw-bold text-muted-custom mb-1">加密模式</label>
-                <select v-model="notifySettings.smtp_tls" class="form-select form-select-sm">
-                  <option value="none">无加密 (None / 内网 25 中继)</option>
-                  <option value="starttls">STARTTLS (推荐 587 / 25)</option>
-                  <option value="ssl">SSL/TLS 隐式加密 (465)</option>
-                </select>
-              </div>
-              <div class="col-12">
-                <label class="form-label small fw-bold text-muted-custom mb-1">发件人邮箱 (From)</label>
-                <input v-model.trim="notifySettings.smtp_from" type="text" class="form-control form-control-sm font-monospace" placeholder="netflow@example.com（可与账号一致）" />
-              </div>
-              <div class="col-6">
-                <label class="form-label small fw-bold text-muted-custom mb-1">认证用户名（可选）</label>
-                <input v-model.trim="notifySettings.smtp_user" type="text" class="form-control form-control-sm font-monospace" placeholder="免认证中继留空" />
-              </div>
-              <div class="col-6">
-                <label class="form-label small fw-bold text-muted-custom mb-1">密码 / 授权码</label>
-                <div class="input-group input-group-sm">
-                  <input v-model="notifySettings.smtp_password" :type="showSmtpPwd ? 'text' : 'password'" class="form-control font-monospace" placeholder="留空/免认证" />
-                  <button class="btn btn-outline-secondary" type="button" @click="showSmtpPwd = !showSmtpPwd">
-                    <i :class="showSmtpPwd ? 'fas fa-eye-slash' : 'fas fa-eye'"></i>
-                  </button>
-                </div>
-              </div>
-              <div class="col-12">
-                <label class="form-label small fw-bold text-muted-custom mb-1">收件人邮箱（多个用逗号分隔）</label>
-                <input v-model.trim="notifySettings.email_to" type="text" class="form-control form-control-sm font-monospace" placeholder="ops@example.com, noc@example.com" />
-              </div>
-            </div>
-          </div>
-
-          <div class="p-2 rounded" style="background: var(--bg-body); border: 1px solid var(--border-color);">
-            <label class="form-label small fw-bold text-muted-custom mb-1">站点访问地址（用于邮件 / Webhook 直达排查深链）</label>
-            <input v-model.trim="notifySettings.public_base_url" type="text" class="form-control form-control-sm font-monospace" placeholder="例: http://netflow.example.com:8080" />
+          <!-- Email Alert Center Entry -->
+          <div class="p-3 rounded d-flex flex-column gap-2" style="background: var(--bg-body); border: 1px solid var(--border-color);">
+            <div class="fw-bold small"><i class="fas fa-envelope-open-text text-warning me-1"></i>SMTP 邮件告警已独立升级为「邮件告警中心」</div>
+            <div class="small text-muted-custom">包含 6 个独立管理页面：SMTP 配置、触发级别条件、通知人员组、变量模板、测试发送验证、发送历史与告警静默。</div>
+            <button type="button" class="btn btn-sm btn-outline-warning" @click="subTab = 'email_center'">
+              <i class="fas fa-arrow-right me-1"></i>前往邮件告警中心
+            </button>
           </div>
 
           <div class="d-flex gap-2 mt-auto">
-            <button class="btn btn-sm btn-outline-warning flex-grow-1" @click="testNotify"><i class="fas fa-vial me-1"></i>发送测试通知</button>
-            <button class="btn btn-sm btn-primary flex-grow-1" @click="saveNotify"><i class="fas fa-save me-1"></i>保存通知设置</button>
+            <button class="btn btn-sm btn-outline-warning flex-grow-1" @click="testNotify"><i class="fas fa-vial me-1"></i>测试 Webhook</button>
+            <button class="btn btn-sm btn-primary flex-grow-1" @click="saveNotify"><i class="fas fa-save me-1"></i>保存 Webhook 设置</button>
           </div>
         </div>
       </div>
@@ -680,6 +643,7 @@ import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import * as echarts from 'echarts';
 import { apiJson, apiDownload, formatBytes, formatRateValue, formatTimeLabel, getChartTheme, resolveTimeWindow } from '../utils/api';
 import { useAppStore } from '../store/useAppStore';
+import EmailCenterView from './EmailCenterView.vue';
 
 const store = useAppStore();
 const subTab = ref('events');
@@ -813,7 +777,8 @@ async function whitelistAlertSource(ev) {
     });
     if (res.code === 0) {
       store.showToast(res.message || `已将 ${ev.source} 加入白名单`, 'success');
-      if (subTab.value === 'rules') loadRulesAndNotify();
+      await fetchAlertSummary();
+      if (subTab.value === 'rules') await loadRulesAndNotify();
     } else {
       store.showToast(res.message || '加白失败', 'danger');
     }

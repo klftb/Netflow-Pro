@@ -578,7 +578,7 @@ func (c *ConfigController) TestNotifySettings(ctx *gin.Context) {
 		ID:             "ALT-TEST-PROBE",
 		RuleName:       "线路高带宽利用率告警 (测试推送)",
 		Type:           "BANDWIDTH_UTILIZATION",
-		Severity:       alert.SeverityHigh,
+		Severity:       alert.SeverityCritical,
 		Status:         "OPEN",
 		DeviceName:     "Core-FW-Sample",
 		ExporterIP:     "10.23.251.238",

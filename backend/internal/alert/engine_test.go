@@ -373,15 +373,33 @@ func TestSendAlertNotifications_WebhookAndEmailParallel(t *testing.T) {
 	if !HasActiveChannel(cfg) {
 		t.Fatal("expected HasActiveChannel=true")
 	}
+	// 1. Non-CRITICAL (HIGH) alert: Webhook fires, email must NOT fire
+	highEv := model.AlertEvent{
+		ID:       "ALT-HIGH",
+		Title:    "高等级告警测试",
+		Severity: SeverityHigh,
+		Status:   "OPEN",
+		LastSeen: "2026-12-21 10:04:00",
+	}
+	if err := SendAlertNotifications(context.Background(), cfg, highEv, false); err != nil {
+		t.Fatalf("SendAlertNotifications(HIGH) failed: %v", err)
+	}
+	rcptsHigh, _ := getCaptured()
+	if !webhookHit || len(rcptsHigh) != 0 {
+		t.Fatalf("expected HIGH to hit webhook only and skip email: webhookHit=%v rcpts=%v", webhookHit, rcptsHigh)
+	}
+
+	// 2. CRITICAL alert: both Webhook and email must fire
+	webhookHit = false
 	err := SendAlertNotifications(context.Background(), cfg, model.AlertEvent{
 		ID:       "ALT-BOTH",
 		Title:    "双渠道告警测试",
-		Severity: SeverityHigh,
+		Severity: SeverityCritical,
 		Status:   "OPEN",
 		LastSeen: "2026-12-21 10:05:00",
 	}, true)
 	if err != nil {
-		t.Fatalf("SendAlertNotifications failed: %v", err)
+		t.Fatalf("SendAlertNotifications(CRITICAL) failed: %v", err)
 	}
 	rcpts, raw := getCaptured()
 	if !webhookHit || len(rcpts) != 1 || !strings.Contains(raw, "#059669") {
@@ -549,5 +567,83 @@ func TestParseDFMaxUsagePctAndDeepLink(t *testing.T) {
 	}
 	if bad := buildInspectorDeepLink("javascript:alert(1)", ev); bad != "" {
 		t.Fatalf("unsafe scheme must be rejected, got %q", bad)
+	}
+}
+
+func TestResolveIgnoredAlerts_PlainAndCIDR(t *testing.T) {
+	eng := NewEngine(nil, nil, "")
+	eng.eventsByKey["r1|10.0.6.241"] = &model.AlertEvent{ID: "A1", DedupKey: "r1|10.0.6.241", RuleID: "r1", Status: "OPEN", Source: "10.0.6.241"}
+	eng.eventsByKey["r1|10.0.6.99"] = &model.AlertEvent{ID: "A2", DedupKey: "r1|10.0.6.99", RuleID: "r1", Status: "OPEN", Source: "10.0.6.99"}
+	eng.eventsByKey["r2|10.0.6.241"] = &model.AlertEvent{ID: "A3", DedupKey: "r2|10.0.6.241", RuleID: "r2", Status: "OPEN", Source: "10.0.6.241"}
+
+	// Plain IP without /32 must immediately resolve matching OPEN alert in same rule only
+	if n := eng.ResolveIgnoredAlerts(context.Background(), "r1", "10.0.6.241", "admin"); n != 1 {
+		t.Fatalf("expected 1 resolved alert, got %d", n)
+	}
+	if eng.eventsByKey["RESOLVED:A1"] == nil || eng.eventsByKey["RESOLVED:A1"].Status != "RESOLVED" {
+		t.Fatal("expected A1 to be moved to RESOLVED immediately")
+	}
+	if eng.eventsByKey["r1|10.0.6.99"] == nil || eng.eventsByKey["r2|10.0.6.241"] == nil {
+		t.Fatal("unrelated alerts must remain OPEN")
+	}
+}
+
+func TestEmailCenter_ConditionsGroupsSilenceAndTemplate(t *testing.T) {
+	now := time.Now()
+	evHigh := model.AlertEvent{ID: "E1", Type: "EXFILTRATION_UPLOAD", Severity: SeverityHigh, Source: "10.0.2.15", ExporterIP: "198.51.100.1", Title: "<script>alert(1)</script>外发"}
+	evCrit := model.AlertEvent{ID: "E2", Type: "EXFILTRATION_UPLOAD", Severity: SeverityCritical, Source: "10.0.2.15", ExporterIP: "198.51.100.1", Title: "<script>alert(1)</script>外发", Description: "上传 5GB", MetricValue: 5120, ThresholdValue: 4096, Unit: "MB", HitCount: 2, LastSeen: now.Format("2006-01-02 15:04:05")}
+
+	// 1. Conditions
+	cond := model.EmailConditions{Enabled: true, Severities: []string{"CRITICAL"}, RuleTypes: []string{"EXFILTRATION_UPLOAD"}}
+	if MatchEmailConditions(cond, evHigh) || !MatchEmailConditions(cond, evCrit) {
+		t.Fatal("expected only CRITICAL EXFILTRATION_UPLOAD to match conditions")
+	}
+
+	// 2. Groups routing with dedup and optional per-group severity override
+	groups := []model.EmailNotifyGroup{
+		{ID: "g1", Name: "核心组", Recipients: "a@example.com, b@example.com", Enabled: true},
+		{ID: "g2", Name: "高危值班", Recipients: "b@example.com; c@example.com", Severities: []string{"HIGH"}, Enabled: true},
+		{ID: "g3", Name: "停用组", Recipients: "d@example.com", Enabled: false},
+	}
+	rcptsCrit, grpCrit := ResolveEmailRecipients(groups, "", evCrit)
+	if len(rcptsCrit) != 2 || len(grpCrit) != 1 || grpCrit[0] != "核心组" {
+		t.Fatalf("unexpected CRITICAL recipients: rcpts=%v groups=%v", rcptsCrit, grpCrit)
+	}
+	rcptsHigh, _ := ResolveEmailRecipients(groups, "", evHigh)
+	if len(rcptsHigh) != 3 {
+		t.Fatalf("expected 3 deduplicated recipients for HIGH, got %v", rcptsHigh)
+	}
+
+	// 3. Silence matching (time window + CIDR)
+	silences := []model.AlertSilence{
+		{
+			ID: "s1", Name: "维护窗口", RuleType: "EXFILTRATION_UPLOAD", SourceCIDR: "10.0.2.0/24",
+			StartsAt: now.Add(-10 * time.Minute).Format("2006-01-02 15:04:05"),
+			EndsAt:   now.Add(10 * time.Minute).Format("2006-01-02 15:04:05"),
+			Enabled:  true,
+		},
+	}
+	if MatchAlertSilence(silences, evCrit, now) == nil {
+		t.Fatal("expected active silence rule to suppress matching alert")
+	}
+	if MatchAlertSilence(silences, evCrit, now.Add(30*time.Minute)) != nil {
+		t.Fatal("expired silence rule must not match")
+	}
+
+	// 4. Template variable rendering with XSS escaping
+	tpl := model.EmailTemplate{
+		Name:       "自定义",
+		EventKind:  "TRIGGER",
+		SubjectTpl: "[{{.Severity}}] {{.Source}} - {{.MetricValue}}{{.Unit}}",
+		BodyTpl:    "<p>{{.Title}}</p>{{.DeepLinkHTML}}",
+		IsHTML:     true,
+		Enabled:    true,
+	}
+	subj, body := RenderEmailTemplate(tpl, evCrit, false, "http://netflow.example.com:8080")
+	if subj != "[CRITICAL] 10.0.2.15 - 5120.00MB" {
+		t.Fatalf("unexpected subject: %q", subj)
+	}
+	if strings.Contains(body, "<script>") || !strings.Contains(body, "&lt;script&gt;") || !strings.Contains(body, "ip=10.0.2.15") {
+		t.Fatalf("expected escaped HTML and deep link, got: %s", body)
 	}
 }

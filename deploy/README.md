@@ -2,8 +2,10 @@
 
 > **发布版本**: `v2.1` | **更新日期**: `2026-12-22`  
 > **核心改进**:  
-> - **v2.1（含 2026-12-22 稳定性、精度与安全雷达更新）**: 趋势图 CIDR 超网折叠优化（SQL 体积缩减 96%，24h 单设备从超时恢复至 ~1.2s）+ 单次 `timeSlots` 计算 + `rows.Err()` 透传；趋势图支持横向框选时间联动刷新桑基图与 TopN；TopN「对象 / 标识」完整双行展示且下钻 IP 透传时间窗口与设备过滤；告警新增 SMTP 邮件告警通道（支持 `none` 内网中继 `PLAIN/LOGIN` 及 `starttls`/`ssl` 严格 TLS 校验）、规则一键开启/关闭开关、**外部/内部扫描目标 IP 与端口明细及反向回包误报过滤**、**水平扫主机 (`HOST_SWEEP_SCAN`) / 违规公网暴露四元组校验 (`EXPOSURE_HIGH_RISK`) / 异常公网上传 (`EXFILTRATION_UPLOAD`) / 洪泛反射与 ICMP 隧道 (`FLOOD_OR_TUNNEL`) / 磁盘水位自监控 (`SYSTEM_DISK_USAGE`)**、**告警卡片一键加白 & 通知直达排查深链**；采集器增加时间戳钳制防止未来脏分区；固化完整 `go.sum` 支持离线复现构建；修复设备总览 24h 总量/流数跨口翻倍累加并增加接口类型徽标；修复 Kafka 卷挂载与容量上限保护，收敛 `flows_raw` `14d` / `flows_5m` `180d` TTL，默认面板窗口统一为 `6H`。
+> - **v2.1（含 2026-12-22 邮件告警中心、主题视觉与文档更新）**: 新增 **6 页签独立邮件告警中心**（SMTP 邮箱配置 / 触发条件与级别默认仅 `CRITICAL` / 通知人员组 / 自定义变量模板与沙箱预览 / 测试发送验证 / 发送历史 90 天 TTL 与告警静默规则，全部持久化至 ClickHouse）；白名单加白后即时闭环置为 `RESOLVED` 并实现 IP 与 `/32` 等价去重；更换全新 Logo 与 Favicon、标题精简为 `NetFlow Pro | 流量分析平台`，全面适配浅色/深色主题（含图表、弹窗、下拉菜单及夜间地址栏对比度）；补充项目启动、配置与 7 大功能模块使用说明。此前已落地：趋势图 CIDR 超网折叠优化（SQL 体积缩减 96%，24h 单设备从超时恢复至 ~1.2s）+ 单次 `timeSlots` 计算 + `rows.Err()` 透传；趋势图横向框选联动桑基图与 TopN；TopN「对象 / 标识」双行完整展示与下钻透传；规则一键开关、**外部/内部扫描目标 IP 与端口明细及反向回包误报过滤**、**5 项高回报安全告警与磁盘水位自监控**、**告警卡片一键加白 & 排查深链**；采集器时间戳钳制；固化完整 `go.sum`；修复设备总览 24h 总量/流数跨口翻倍累加并增加接口类型徽标；修复 Kafka 卷挂载与容量上限保护，收敛 `flows_raw` `14d` / `flows_5m` `180d` TTL，默认面板窗口统一为 `6H`。
 > - **v2.0 性能规模化与企业级治理 (Phase 2 + Phase 3)**: 设备总览后台 Worker Pool 并发缓存（8 Worker + `flows_5m`），Kafka 3.7 KRaft 削峰缓冲闭环，CIDR 精准内网判别、TopN 源/目的/会话对切换、动态 `app_mapping` 下拉、五元组真分页 + CSV 导出 + 值守自动刷新 + 基线对比曲线；Vue 3 + Vite 全模块离线前端经 Go `embed.FS` 内嵌单二进制发布（零外部 CDN + `'self'` CSP），RBAC 视图隔离与强密码策略，`ntopng.audit_logs` 操作审计与行级数据分权，NetBox 部门/Site 联动 95 峰值计费报表（CSV/HTML/PDF 导出及 Webhook 定时推送）。
+>
+> **快速跳转**: [硬件与端口要求](#一服务器硬件推荐与运行环境要求) · [一键部署](#三方式-a一键全自动安装部署推荐耗时约-35-分钟) · [项目启动说明](#十三项目启动说明生产与本地开发) · [配置与邮件告警中心](#十四配置说明参数集成与邮件告警中心) · [功能使用指南](#十五功能使用指南) · [运维排查](#七运维排查与日常管理命令)
 
 ---
 
@@ -108,11 +110,11 @@ chmod +x install_rocky8.sh build_backend.sh collector/flow_collector.py
 3. 自动配置 ClickHouse 官方 LTS 源并安装最新修复版本（建议 `>= 26.8.36.3-lts`），写入 `<listen_host replace="replace">127.0.0.1</listen_host>` 仅允许本机回环访问（消除 8123/9000 未授权暴露及 IPv6 禁用崩溃问题），并固化 systemd `RuntimeDirectory=clickhouse-server`；
 4. 自动连接 ClickHouse 导入完整的 `ntopng` 数据库架构、物化视图、LibreNMS 扩展字段与默认管理员账号；
 5. 自动安装 Docker CE（自动携带 `--allowerasing` 解决 Rocky 8 预装 `podman`/`runc` 冲突）与 Docker Compose 插件，以 `127.0.0.1:9092:9092` 仅本地绑定拉起 Kafka 容器；
-6. 自动在目标机执行 `go mod tidy`、安全单元测试（`go test`）与 `CGO_ENABLED=0` 纯静态编译生成 `flow-server`，并部署启动 `flow-collector.service` 与 `flow-backend.service`；
+6. 自动在目标机执行安全单元测试（`go test`）与 `CGO_ENABLED=0` 纯静态编译生成 `flow-server`（仓库已固化完整 `go.sum`，带缓存或 `GOTOOLCHAIN=auto` 环境可直接复现构建），并部署启动 `flow-collector.service` 与 `flow-backend.service`；
 7. 自动配置 Firewalld 防火墙**仅放行**业务 Web (`8080/tcp`) 与采集端口 (`2055/udp`, `6343/udp`)，并主动移除外部 `8123/9000/9092` 端口放行规则；
 8. 自动执行端到端服务健康体检并输出访问地址与账号密码（同时沉淀 `/opt/flow-backend/nginx/netflow-pro.conf` 供按需启用 HTTPS）。
 
-> **【部署后必做防爆盘加固】**：一键脚本目前保留 ClickHouse 官方默认日志与 `flows_5m` 365天 TTL。为避免几个月后 ClickHouse 内置系统日志表写满根分区，部署完成后请务必按下方 **[方式 B 第 2 步中的“ClickHouse 防爆日志与 journald 上限配置”](#2-clickhouse-数据库安装与重启持久化配置)** 补充防膨胀配置（磁盘小于 100GB 的环境还建议将 `flows_5m` 调整为 `180天 TTL`）。
+> **【部署后必做防爆盘加固】**：`init_clickhouse.sql` 已默认收敛为 `flows_raw` `14天 TTL` / `flows_5m` `180天 TTL`（邮件发送日志 `email_send_logs` 为 `90天 TTL`）。但一键脚本仍保留 ClickHouse 官方默认系统日志配置，为避免几个月后内置 `system.text_log`/`trace_log` 写满根分区，部署完成后请务必按下方 **[方式 B 第 2 步中的“ClickHouse 防爆日志与 journald 上限配置”](#2-clickhouse-数据库安装与重启持久化配置)** 补充防膨胀配置（历史老库若仍为 `365天 TTL`，可按需调整为 `180天`）。
 
 ---
 
@@ -246,7 +248,7 @@ RuntimeMaxUse=100M
 EOF
 systemctl restart systemd-journald
 
-# （可选）若数据盘总容量不足 100GB，建议将 5 分钟聚合表保留期从 365 天调整为 180 天：
+# （可选）历史老库如仍为 365 天 TTL 且数据盘不足 100GB，可在线收敛为 180 天：
 # clickhouse-client --query "ALTER TABLE ntopng.flows_5m MODIFY TTL time_bucket + toIntervalDay(180)"
 ```
 
@@ -750,7 +752,166 @@ nginx -t && systemctl enable --now nginx
 
 ---
 
-## 十五、v2.0（阶段二 & 阶段三）升级指南与前端离线构建
+## 十三、项目启动说明（生产与本地开发）
+
+### 1. 生产环境启停顺序与健康校验
+生产环境推荐按 **存储 → 缓冲队列 → 采集器 → 后端 API** 顺序启动，重启单项服务可按需执行：
+
+```bash
+# 按依赖顺序启动
+systemctl start clickhouse-server
+cd /opt/flow-pipeline && docker compose up -d
+systemctl start flow-collector flow-backend
+
+# 查看服务状态
+systemctl status clickhouse-server flow-collector flow-backend --no-pager
+docker ps -f name=flow-kafka
+
+# 若环境配置了 HTTP_PROXY，本机健康探测务必加 --noproxy '*'
+curl --noproxy '*' -s http://127.0.0.1:8080/api/v1/health
+```
+
+首次访问 `http://<服务器IP或域名>:8080/`，默认管理员账号为 **`admin` / `admin`**，登录后请立即在系统配置或右上角菜单修改密码。
+
+### 2. 本地源码开发与构建验证
+
+#### (1) 前置依赖
+- **Go**: `1.26.x`（`backend/go.mod` 指定 `go 1.26.12`，建议 `GOTOOLCHAIN=auto`）
+- **Node.js**: `v20` / `v22+`（用于编译 `frontend-app/`）
+- **Python**: `3.9+`（采集器可选依赖 `pyzmq`）
+- **ClickHouse**: 本地或可达的 `9000` (Native) / `8123` (HTTP) 实例，并已导入 `deploy/sql/init_clickhouse.sql`
+- **Kafka**（可选）: `127.0.0.1:9092`，不传 `--kafka-brokers` / `-kafka-brokers` 时走采集器直写 ClickHouse 模式
+
+#### (2) 前端构建与开发调试
+前端源码位于根目录 `frontend-app/`（Vue 3 + Bootstrap 5 + FontAwesome 6 + ECharts 5），打包产物直接输出至 `backend/cmd/server/dist/` 并通过 Go `embed.FS` 内嵌进二进制：
+
+```bash
+cd frontend-app
+npm install
+
+# 本地热更新开发（开发调试用）
+npm run dev
+
+# 生产离线构建（输出到 ../backend/cmd/server/dist/，零外部 CDN）
+npm run build
+```
+
+> **注意**：`frontend-app/src/assets/logo-mark.png`、`frontend-app/public/favicon.png` 等 PNG 资源已纳入仓库；由于 `.gitignore` 默认忽略 `*.png`，后续若新增 PNG 静态图标需使用 `git add -f`。每次 `npm run build` 后若同步维护部署包，请将 `backend/cmd/server/dist/` 同步复制到 `deploy/backend/cmd/server/dist/`。
+
+#### (3) 启动 Go 后端与验证单测
+仓库已固化完整 `backend/go.sum`，无需反复执行 `go mod tidy`：
+
+```bash
+cd backend
+
+# 直接运行（不连 Kafka 时可省略 -kafka-brokers）
+GOTOOLCHAIN=auto go run ./cmd/server \
+  -listen 127.0.0.1 -port 8080 \
+  -ch-addr 127.0.0.1:9000 -ch-db ntopng \
+  -kafka-brokers 127.0.0.1:9092 -kafka-topic netflow-raw
+
+# 运行 10 大核心包无缓存单元测试
+GOTOOLCHAIN=auto go test -count=1 \
+  ./cmd/server ./internal/auth ./internal/controller ./internal/repository \
+  ./internal/alert ./internal/system ./internal/ingest ./internal/syncer \
+  ./internal/billing ./internal/netbox
+```
+
+*(注：`backend/test/` 为历史端到端接口联调测试，需运行态服务及有效 JWT Token，日常回归请执行上述 10 个核心包单测。)*
+
+#### (4) 启动 Python 采集网桥与单测
+```bash
+# 运行采集器协议与采样率单元测试
+python3 -m unittest deploy/collector/test_flow_collector.py
+
+# 本地启动采集器（支持 --test 发送合成测试流验证入库）
+python3 deploy/collector/flow_collector.py \
+  --udp-port 2055 --sflow-port 6343 \
+  --kafka-brokers 127.0.0.1:9092 --kafka-topic netflow-raw
+```
+
+---
+
+## 十四、配置说明（参数、集成与邮件告警中心）
+
+### 1. 后端 CLI 参数与环境变量
+环境变量优先级高于同名命令行参数（均定义于 `backend/cmd/server/main.go` 等模块）：
+
+| CLI 参数 | 对应环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `-listen` | `LISTEN_HOST` | `0.0.0.0` | HTTP 绑定地址；前置 Nginx HTTPS 时建议设为 `127.0.0.1` |
+| `-port` | `PORT` | `8080` | Web 控制台与 RESTful API 端口 |
+| `-ch-addr` | `CLICKHOUSE_ADDR` | `127.0.0.1:9000` | ClickHouse Native 地址 |
+| `-ch-db` | — | `ntopng` | ClickHouse 数据库名 |
+| `-ch-user` / `-ch-pass` | — | `default` / 空 | ClickHouse 认证凭据 |
+| `-kafka-brokers` | `KAFKA_BROKERS` | 空 | Kafka 集群地址（逗号分隔）；为空则不启动消费 Worker |
+| `-kafka-topic` | `KAFKA_TOPIC` | `netflow-raw` | 原始流 Kafka Topic |
+| `-kafka-group` | `KAFKA_GROUP` | `flow-backend-clickhouse-ingestor` | Kafka 消费者组 ID |
+| — | `JWT_SECRET` | 自动生成 | 建议显式注入 ≥32 位随机串；未设置时自动生成并持久化到 `JWT_SECRET_FILE` 或 `/opt/flow-backend/config/.jwt_secret`（`0600`） |
+| — | `JWT_SECRET_FILE` | — | 自定义 JWT 密钥文件路径 |
+| — | `CORS_ALLOWED_ORIGINS` | 空 | 默认同源访问；需跨域时填写逗号分隔白名单源 |
+| — | `LIBRENMS_URL` / `LIBRENMS_TOKEN` | — | LibreNMS API 兜底配置（优先读取数据库 `system_configs`） |
+| — | `NETBOX_URL` / `NETBOX_TOKEN` | — | NetBox API 兜底配置（优先读取数据库 `system_configs`） |
+| — | `PUBLIC_BASE_URL` | — | 外部访问基地址（如 `https://netflow.example.com`），用于告警通知直达 IP 画像深链（数据库配置优先） |
+
+### 2. 采集器常用参数 (`deploy/collector/flow_collector.py`)
+| 参数 | 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `--udp-host` / `--udp-port` | — | `0.0.0.0` / `2055` | NetFlow v5/v9/IPFIX 监听地址与端口 |
+| `--sflow-port` | — | `6343` | sFlow v5 监听端口（设为 `0` 可禁用） |
+| `--default-sampling-rate` | `DEFAULT_SAMPLING_RATE` | `1` | 报文与设备未携带采样率时的兜底倍率 |
+| `--zmq-endpoint` | — | `tcp://127.0.0.1:5556` | ZeroMQ PUB 发布地址 |
+| `--ch-endpoint` | — | `http://127.0.0.1:8123/?query=INSERT+INTO+ntopng.flows_raw+FORMAT+JSONEachRow` | ClickHouse HTTP 写入地址（直写模式或回退使用） |
+| `--kafka-brokers` / `--kafka-topic` | `KAFKA_BROKERS` / `KAFKA_TOPIC` | 空 / `netflow-raw` | 启用 Kafka 削峰缓冲生产模式 |
+| `--kafka-max-buffer` | — | `200000` | Kafka 短暂不可用时的本地内存队列上限 |
+| `--no-ch` / `--test` | — | `false` | 禁用 ClickHouse 写入 / 发送合成测试流后退出 |
+
+### 3. 告警规则、白名单与 6 页签邮件告警中心
+进入左侧导航 **【告警与 IP 排查】**：
+- **告警策略与白名单**：内置 9 条告警策略（带宽利用率、流量突增、端口扫描、水平扫主机、违规公网暴露、异常公网上传、洪泛反射与 ICMP 隧道、磁盘水位自监控、设备断流静默），支持一键启用/停用、阈值调整与白名单忽略列表。在告警卡片点击 **「一键加白」** 或编辑规则白名单保存后，后端会**即时将该源对应的活跃事件标记为 `RESOLVED`**（支持纯 IP 与 `/32` 等价匹配去重，无需等待下一轮评估周期）。
+- **邮件告警中心（6 个独立子页签，全部持久化至 ClickHouse）**：
+  1. **SMTP 邮箱配置**：配置服务器地址、端口、加密模式（`none` 内网中继明文 / `starttls` / `ssl`）、发件人、认证账号密码（掩码回显，留空或保持掩码不覆盖原密码）及 `public_base_url` 深链地址。
+  2. **触发条件与级别**：控制全局邮件开关、是否发送恢复通知（`RESOLVED`）、触发级别多选（**默认仅 `CRITICAL`**）以及限定告警类型（全不选表示全部类型）。
+  3. **通知人员组**：按值班组/部门维护邮箱列表（支持逗号/分号/换行分隔），可单独覆盖本组接收级别（留空继承全局条件）；首次启动时若旧配置存在 `notify_email_to`，会自动迁移至 `builtin-default-group`。
+  4. **告警邮件模板**：支持 HTML / 纯文本模板、实时沙箱预览（`iframe sandbox=""`）、自定义标题与正文占位符（`{{.Title}}`、`{{.Severity}}`、`{{.Status}}`、`{{.RuleName}}`、`{{.RuleType}}`、`{{.Source}}`、`{{.DeviceName}}`、`{{.ExporterIP}}`、`{{.IfName}}`、`{{.MetricValue}}`、`{{.ThresholdValue}}`、`{{.Unit}}`、`{{.Description}}`、`{{.LastSeen}}`、`{{.HitCount}}`、`{{.TopInternalIPs}}`、`{{.DetailsHTML}}`、`{{.DeepLink}}`、`{{.DeepLinkHTML}}`），所有变量均经白名单替换与 HTML 转义防注入；内置触发/恢复模板可编辑或停用，不可删除。
+  5. **测试发送验证**：选择通知人员组或输入临时邮箱、指定模板、模拟告警级别与触发/恢复事件，支持勾选「忽略级别限制强制发送」端到端验证 SMTP 与渲染效果，结果同步落库。
+  6. **发送历史与静默**：按规则类型、级别、设备 IP、源 IP/CIDR 配置维护窗口静默规则（生效期内邮件记为 `SUPPRESSED` 不重复投递）；下方检索 `ntopng.email_send_logs`（`90天 TTL`），按 `SENT` / `FAILED` / `SUPPRESSED` / `SKIPPED` 与关键词排查投递记录。
+
+对应新增数据表（启动时自动幂等创建）：`ntopng.email_notify_groups`、`ntopng.email_templates`、`ntopng.alert_silences`、`ntopng.email_send_logs`（`TTL created_at + INTERVAL 90 DAY`）。
+
+### 4. 第三方集成与安全认证
+- **LibreNMS / NetBox / LDAP**：在管理员 **【系统配置与审计】** 中配置并测试连通性；所有敏感凭据（Token、绑定密码、SMTP 密码、Webhook 密钥）在 GET 接口统一返回 `********`，提交掩码时保留原值。
+- **NetBox 同步策略**：后台每 15 分钟执行增量巡检、每 24 小时全量兜底，也可在 **【业务网段与 IPAM】** 页手动触发「增量同步」或「全量对账」。
+
+---
+
+## 十五、功能使用指南
+
+### 1. 左侧导航 7 大功能模块
+| 菜单入口 | 核心能力与典型使用场景 |
+| :--- | :--- |
+| **全网流量分析大屏** | 默认 `6H` 窗口；双向吞吐趋势图支持**鼠标横向拖动框选时段**联动刷新 TopN 与桑基图、叠加昨日/上周同期基线曲线；TopN 支持切换 **Top 源 IP / 目的 IP / 会话对 (`Src↔Dst`)**，点击任意 IP 直接带着当前时间窗口与设备筛选下钻至 IP 画像。 |
+| **设备与接口监控** | 后台 Worker Pool 并发缓存加速；展示设备 24h 去重总量/流数（消除跨 LAN/WAN 双口翻倍）、接口 `VLAN/内网` / `VPN/隧道` / `未收录` / `WAN/专线` 类型徽标及 LibreNMS `ifAlias` 备注；支持校正端口速率与自定义显示名。 |
+| **接口会话透视** | 按设备/接口/协议/应用（动态读取 `app_mapping`）检索五元组会话明细，支持服务端真分页、多列排序与一键导出 CSV。 |
+| **业务网段与 IPAM** | 管理业务部门 CIDR 网段划分与主机 IP 资产映射表，支持 NetBox 增量同步、全量删除对账及手动维护。 |
+| **告警与 IP 排查** | 集成 **活跃/历史告警**、**告警策略开关与阈值管理**、**6 页签邮件告警中心**、**Webhook 推送配置** 及 **内网 IP 流量画像排查**；支持从邮件/Webhook 深链 `#/alerts?ip=<IP>&range=6h` 一键定位该 IP 的速率、对端主机与协议分布。 |
+| **95 峰值计费报表** | 联动 NetBox 部门（Tenant）/机房（Site）维度生成日/周/月 95 峰值计费统计报表，支持 CSV / HTML / PDF 导出及定时 Webhook 推送。 |
+| **系统配置与审计** | 仅管理员可见：本地用户与 LDAP/AD 配置、LibreNMS/NetBox API、JSON 配置模块导出/导入热生效、后台服务状态与重启、一键巡检及 `ntopng.audit_logs` 操作审计检索。 |
+
+### 2. 界面体验与角色权限
+- **深色 / 浅色主题切换**：点击侧边栏底部主题按钮平滑切换浅色/深色模式，偏好自动持久化至浏览器 `localStorage`，ECharts 图表、弹窗、下拉框及顶部 IP 地址栏均同步适配高对比度配色。
+- **侧边栏折叠与自动刷新**：支持折叠侧边栏扩大图表视野，顶栏支持设置关闭 / 15s / 30s / 1m 自动轮询刷新。
+- **角色权限隔离**：`viewer` 或 LDAP 只读用户登录后自动隐藏编辑/删除/重启/邮件配置保存等高危操作入口与【系统配置与审计】菜单，且后端全部管理接口受 `middleware.RequireAdmin()` 兜底保护（含 `/api/v1/email-center/*` 写入与测试接口）。
+
+### 3. 常用 REST API 速查（除健康检查与登录外需携带 JWT `Authorization: Bearer <token>`）
+- 健康检查与认证：`GET /api/v1/health`、`POST /api/v1/auth/login`
+- 告警与加白：`GET /api/v1/alerts/rules`、`POST /api/v1/alerts/rules`（管理员）、`POST /api/v1/alerts/rules/:id/ignore`（管理员，即时闭环）
+- 邮件告警中心：`/api/v1/email-center/{smtp,conditions,groups,templates,templates/preview,silences,logs,test}`（其中 `smtp`/`conditions`/`test` 及全部写/删接口仅管理员可调用）
+- NetBox 手动同步：`POST /api/v1/config/netbox/sync/now?mode=delta|full`（管理员）
+
+---
+
+## 十六、v2.0（阶段二 & 阶段三）升级指南与前端离线构建
 
 ### 1. 前端 Vite 工程离线重构与后端内嵌
 前端工程位于根目录 `frontend-app/`（Vue 3 + Bootstrap 5 + FontAwesome 6 + ECharts 5），打包产物直接输出至 `backend/cmd/server/dist/` 并通过 Go `embed.FS` 嵌入单二进制 `flow-server`：
@@ -776,7 +937,13 @@ bash /root/deploy_phase3/upgrade_phase3.sh
 
 ---
 
-## 十六、版本变更说明（v2.0 与 v2.1）
+## 十七、版本变更说明（v2.0 与 v2.1）
+
+### v2.1 邮件告警中心、主题视觉与交互优化（2026-12-22）
+- **独立 6 页签邮件告警中心**：新增 `EmailCenterView.vue` 与 6 个子组件（SMTP 邮箱配置、触发条件与级别、通知人员组、自定义模板变量与沙箱预览、测试发送验证、发送历史 90 天 TTL 与告警静默规则），后端新增 `email_center.go`（model / repository / alert / controller）并自动幂等建表与迁移历史 `notify_email_to`。
+- **告警级别默认仅 `CRITICAL` 与白名单即时闭环**：全局邮件触发默认收敛为 `CRITICAL`（可在第 2 页签按需扩展级别与告警类型）；新增 `ResolveIgnoredAlerts`，在告警卡片一键加白或保存规则白名单后立即将对应活跃事件置为 `RESOLVED` 并等效去重纯 IP 与 `/32`。
+- **全新品牌 Logo / Favicon 与深浅色主题全适配**：替换互锁 N 形图标与浏览器 Favicon，标题调整为 `NetFlow Pro | 流量分析平台`；优化浅色/深色主题全站对比度、平滑过渡、ECharts 主题同步及夜间模式顶部 IP 地址栏可读性，清除 `EmailHistorySilenceTab.vue` 输入占位示例中的真实内网 IP。
+- **文档完善**：补充项目启动说明（生产启停与本地开发）、CLI/环境变量配置速查表、邮件告警中心配置说明与 7 大功能模块使用指南，修正过时的 `365 天` TTL 提示。
 
 ### v2.1 后续稳定性与精度更新（2026-12-22）
 #### 新增与增强

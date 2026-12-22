@@ -227,6 +227,9 @@ func main() {
 	govCtrl := controller.NewGovernanceController(repo)
 	govCtrl.RegisterRoutes(r)
 
+	emailCenterCtrl := controller.NewEmailCenterController(repo, alertEngine)
+	emailCenterCtrl.RegisterRoutes(r)
+
 	billingSched := billing.NewBillingScheduler(repo)
 	billingSched.Start()
 

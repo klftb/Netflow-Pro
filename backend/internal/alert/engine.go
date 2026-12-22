@@ -37,6 +37,10 @@ type Engine struct {
 	portScanThreshold uint64
 	silenceMinutes    int
 	notifyCfg         model.NotifySettings
+	emailConds        model.EmailConditions
+	emailGroups       []model.EmailNotifyGroup
+	emailTemplates    []model.EmailTemplate
+	alertSilences     []model.AlertSilence
 	rules             []model.AlertRule
 	eventsByKey       map[string]*model.AlertEvent
 	streakCounters    map[string]int
@@ -99,11 +103,20 @@ func (e *Engine) ReloadFromDB(ctx context.Context) {
 	defer cancel()
 
 	sysCfg, _ := e.repo.GetSystemConfigs(qCtx)
+	_ = e.repo.EnsureEmailCenterTables(qCtx)
+	emailConds, _ := e.repo.GetEmailConditions(qCtx)
+	emailGroups, _ := e.repo.GetEmailNotifyGroups(qCtx)
+	emailTpls, _ := e.repo.GetEmailTemplates(qCtx)
+	alertSilences, _ := e.repo.GetAlertSilences(qCtx)
 	rules, rErr := e.repo.GetAlertRules(qCtx)
 	events, eErr := e.repo.GetAlertEvents(qCtx, 200)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.emailConds = emailConds
+	e.emailGroups = emailGroups
+	e.emailTemplates = emailTpls
+	e.alertSilences = alertSilences
 
 	if v, err := strconv.ParseUint(sysCfg["port_scan_threshold"], 10, 64); err == nil && v > 0 {
 		e.portScanThreshold = v
@@ -952,13 +965,14 @@ func (e *Engine) recordOrUpdateAlert(ctx context.Context, rule model.AlertRule, 
 		cooldown = 10 * time.Minute
 	}
 	lastSent := e.lastNotified[incoming.DedupKey]
-	if rule.NotifyEnabled && HasActiveChannel(e.notifyCfg) && (lastSent.IsZero() || now.Sub(lastSent) >= cooldown) {
+	webhookReady := e.notifyCfg.Enabled && strings.TrimSpace(e.notifyCfg.WebhookURL) != ""
+	emailEligible := strings.TrimSpace(e.notifyCfg.SMTPHost) != "" && MatchEmailConditions(e.emailConds, incoming)
+	if rule.NotifyEnabled && (webhookReady || emailEligible) && (lastSent.IsZero() || now.Sub(lastSent) >= cooldown) {
 		shouldNotify = true
 		e.lastNotified[incoming.DedupKey] = now
 		e.eventsByKey[incoming.DedupKey].Notified = true
 		snapshot.Notified = true
 	}
-	notifyCfg := e.notifyCfg
 	e.mu.Unlock()
 
 	if !exists || (exists && existing.HitCount == 1) {
@@ -968,13 +982,7 @@ func (e *Engine) recordOrUpdateAlert(ctx context.Context, rule model.AlertRule, 
 	e.persistEventSnapshot(ctx, snapshot)
 
 	if shouldNotify {
-		go func(cfg model.NotifySettings, ev model.AlertEvent) {
-			nCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			defer cancel()
-			if err := SendAlertNotifications(nCtx, cfg, ev, false); err != nil {
-				log.Printf("[WARN] Alert notification failed (%s): %v", ev.ID, err)
-			}
-		}(notifyCfg, snapshot)
+		e.dispatchAlertChannels(snapshot, false)
 	}
 }
 
@@ -1010,16 +1018,76 @@ func (e *Engine) resolveClearedEvents(ctx context.Context, activeKeys map[string
 	for _, ev := range resolved {
 		log.Printf("[ALERT][RESOLVED] %s (%s)", ev.Title, ev.ID)
 		e.persistEventSnapshot(ctx, ev)
-		if HasActiveChannel(notifyCfg) && notifyCfg.NotifyOnResolve {
-			go func(cfg model.NotifySettings, event model.AlertEvent) {
-				nCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				defer cancel()
-				if err := SendAlertNotifications(nCtx, cfg, event, true); err != nil {
-					log.Printf("[WARN] Alert recovery notification failed (%s): %v", event.ID, err)
-				}
-			}(notifyCfg, ev)
+		if notifyCfg.NotifyOnResolve {
+			e.dispatchAlertChannels(ev, true)
 		}
 	}
+}
+
+// ResolveIgnoredAlerts immediately resolves OPEN/ACKED alerts matching a rule's allowlist CIDRs/IPs
+// so whitelisting takes visual effect at once instead of waiting for the 45s auto-resolve grace window.
+func (e *Engine) ResolveIgnoredAlerts(ctx context.Context, ruleID, ignoreCIDRs, username string) int {
+	var nets []*net.IPNet
+	for _, part := range strings.Split(ignoreCIDRs, ",") {
+		raw := strings.TrimSpace(part)
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "/") {
+			if ip := net.ParseIP(raw); ip != nil {
+				if ip.To4() != nil {
+					raw += "/32"
+				} else {
+					raw += "/128"
+				}
+			}
+		}
+		if _, ipNet, err := net.ParseCIDR(raw); err == nil {
+			nets = append(nets, ipNet)
+		}
+	}
+	if len(nets) == 0 {
+		return 0
+	}
+
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	var resolved []model.AlertEvent
+
+	e.mu.Lock()
+	for k, ev := range e.eventsByKey {
+		if ev.RuleID != ruleID || ev.Status == "RESOLVED" {
+			continue
+		}
+		srcIP := net.ParseIP(strings.TrimSpace(ev.Source))
+		if srcIP == nil {
+			continue
+		}
+		matched := false
+		for _, n := range nets {
+			if n.Contains(srcIP) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		ev.Status = "RESOLVED"
+		ev.ResolvedAt = nowStr
+		ev.LastSeen = nowStr
+		ev.AckedBy = username
+		ev.AckNote = "已加入规则白名单，自动关闭"
+		e.streakCounters[ev.DedupKey] = 0
+		resolved = append(resolved, *ev)
+		delete(e.eventsByKey, k)
+		e.eventsByKey["RESOLVED:"+ev.ID] = ev
+	}
+	e.mu.Unlock()
+
+	for _, ev := range resolved {
+		e.persistEventSnapshot(ctx, ev)
+	}
+	return len(resolved)
 }
 
 func (e *Engine) persistEventSnapshot(ctx context.Context, ev model.AlertEvent) {

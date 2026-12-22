@@ -224,8 +224,25 @@ func (c *TrafficController) SaveAlertRule(ctx *gin.Context) {
 		return
 	}
 	_ = c.alertEngine.ReloadRules(ctx.Request.Context())
+	if strings.TrimSpace(rule.IgnoreCIDRs) != "" {
+		c.alertEngine.ResolveIgnoredAlerts(ctx.Request.Context(), rule.ID, rule.IgnoreCIDRs, ctx.GetString("username"))
+	}
 	recordAudit(c.repo, ctx, "ALERT_RULE_SAVE", rule.ID, rule.Name+" ("+rule.RuleType+")", "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "告警规则已保存并即时生效"})
+}
+
+func normalizeHostCIDR(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" || strings.Contains(t, "/") {
+		return strings.ToLower(t)
+	}
+	if ip := net.ParseIP(t); ip != nil {
+		if ip.To4() != nil {
+			return ip.String() + "/32"
+		}
+		return ip.String() + "/128"
+	}
+	return strings.ToLower(t)
 }
 
 func appendIgnoreCIDR(existing, add string) (string, bool) {
@@ -234,13 +251,18 @@ func appendIgnoreCIDR(existing, add string) (string, bool) {
 	seen := make(map[string]bool, len(parts))
 	for _, p := range parts {
 		t := strings.TrimSpace(p)
-		if t == "" || seen[strings.ToLower(t)] {
+		if t == "" {
 			continue
 		}
-		seen[strings.ToLower(t)] = true
+		key := normalizeHostCIDR(t)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		out = append(out, t)
 	}
-	if seen[strings.ToLower(add)] {
+	addKey := normalizeHostCIDR(add)
+	if seen[addKey] {
 		return strings.Join(out, ","), false
 	}
 	out = append(out, add)
@@ -291,9 +313,13 @@ func (c *TrafficController) AppendAlertRuleIgnore(ctx *gin.Context) {
 		_ = c.alertEngine.ReloadRules(ctx.Request.Context())
 		recordAudit(c.repo, ctx, "ALERT_RULE_WHITELIST", ruleID, fmt.Sprintf("Added %s to ignore_cidrs", cleanIP), "SUCCESS")
 	}
+	resolvedCount := c.alertEngine.ResolveIgnoredAlerts(ctx.Request.Context(), ruleID, target.IgnoreCIDRs, ctx.GetString("username"))
 	msg := fmt.Sprintf("已将 %s 加入规则「%s」白名单并即时生效", cleanIP, target.Name)
 	if !added {
 		msg = fmt.Sprintf("%s 已在规则「%s」白名单中", cleanIP, target.Name)
+	}
+	if resolvedCount > 0 {
+		msg += fmt.Sprintf("（已自动关闭 %d 条当前告警）", resolvedCount)
 	}
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: msg, Data: target})
 }

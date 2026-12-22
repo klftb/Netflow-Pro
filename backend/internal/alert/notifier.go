@@ -31,24 +31,44 @@ func HasActiveChannel(cfg model.NotifySettings) bool {
 	return webhookReady || emailReady
 }
 
-// SendAlertNotifications dispatches an alert (or recovery) to every enabled notification channel.
+// IsCriticalSeverity returns true strictly for CRITICAL alert severity (case-insensitive).
+func IsCriticalSeverity(severity string) bool {
+	return strings.EqualFold(strings.TrimSpace(severity), SeverityCritical)
+}
+
+// WillDeliverNotification reports whether at least one configured channel will send for this event.
+// Email alerts are delivered strictly for CRITICAL severity events.
+func WillDeliverNotification(cfg model.NotifySettings, ev model.AlertEvent) bool {
+	webhookReady := cfg.Enabled && strings.TrimSpace(cfg.WebhookURL) != ""
+	emailReady := cfg.EmailEnabled && strings.TrimSpace(cfg.SMTPHost) != "" && strings.TrimSpace(cfg.EmailTo) != "" && IsCriticalSeverity(ev.Severity)
+	return webhookReady || emailReady
+}
+
+// SendAlertNotifications dispatches an alert (or recovery) to eligible enabled notification channels.
+// SMTP email notifications are sent strictly for CRITICAL severity alerts.
 func SendAlertNotifications(ctx context.Context, cfg model.NotifySettings, ev model.AlertEvent, isRecovery bool) error {
 	var errs []string
 	sentAny := false
 
-	if cfg.Enabled && strings.TrimSpace(cfg.WebhookURL) != "" {
+	webhookReady := cfg.Enabled && strings.TrimSpace(cfg.WebhookURL) != ""
+	emailConfigured := cfg.EmailEnabled && strings.TrimSpace(cfg.SMTPHost) != "" && strings.TrimSpace(cfg.EmailTo) != ""
+
+	if webhookReady {
 		sentAny = true
 		if err := SendWebhookNotification(ctx, cfg, ev, isRecovery); err != nil {
 			errs = append(errs, "Webhook: "+err.Error())
 		}
 	}
-	if cfg.EmailEnabled && strings.TrimSpace(cfg.SMTPHost) != "" && strings.TrimSpace(cfg.EmailTo) != "" {
+	if emailConfigured && IsCriticalSeverity(ev.Severity) {
 		sentAny = true
 		if err := SendEmailNotification(ctx, cfg, ev, isRecovery); err != nil {
 			errs = append(errs, "邮件: "+err.Error())
 		}
 	}
 	if !sentAny {
+		if emailConfigured && !IsCriticalSeverity(ev.Severity) {
+			return nil // Intentionally skip non-CRITICAL email alerts without error
+		}
 		return fmt.Errorf("未启用任何通知渠道（请开启并填写 Webhook 或 SMTP 邮件配置）")
 	}
 	if len(errs) > 0 {
@@ -588,6 +608,16 @@ func selectSMTPAuth(tlsMode, user, password, host string) smtp.Auth {
 
 // SendEmailNotification delivers an HTML alert notification email via SMTP (supports none / starttls / ssl).
 func SendEmailNotification(ctx context.Context, cfg model.NotifySettings, ev model.AlertEvent, isRecovery bool) error {
+	recipients, err := parseEmailRecipients(cfg.EmailTo)
+	if err != nil {
+		return err
+	}
+	subject, htmlBody := formatAlertHTMLWithLink(ev, isRecovery, cfg.PublicBaseURL)
+	return SendCustomEmail(ctx, cfg, recipients, subject, htmlBody)
+}
+
+// SendCustomEmail delivers a rendered HTML email to an explicit list of recipients via configured SMTP.
+func SendCustomEmail(ctx context.Context, cfg model.NotifySettings, recipients []string, subject, htmlBody string) error {
 	host := sanitizeHeaderValue(cfg.SMTPHost)
 	if host == "" {
 		return fmt.Errorf("SMTP 服务器地址不能为空")
@@ -611,10 +641,14 @@ func SendEmailNotification(ctx context.Context, cfg model.NotifySettings, ev mod
 		}
 	}
 
-	recipients, err := parseEmailRecipients(cfg.EmailTo)
+	if len(recipients) == 0 {
+		return fmt.Errorf("收件人邮箱不能为空")
+	}
+	validatedRcpts, err := parseEmailRecipients(strings.Join(recipients, ","))
 	if err != nil {
 		return err
 	}
+	recipients = validatedRcpts
 
 	fromAddr := sanitizeHeaderValue(cfg.SMTPFrom)
 	if fromAddr == "" {
@@ -629,8 +663,7 @@ func SendEmailNotification(ctx context.Context, cfg model.NotifySettings, ev mod
 	}
 	fromAddr = parsedFrom.Address
 
-	subject, htmlBody := formatAlertHTMLWithLink(ev, isRecovery, cfg.PublicBaseURL)
-	encodedSubject := mime.QEncoding.Encode("utf-8", subject)
+	encodedSubject := mime.QEncoding.Encode("utf-8", sanitizeHeaderValue(subject))
 	var msg strings.Builder
 	msg.WriteString(fmt.Sprintf("From: NetFlow Pro <%s>\r\n", fromAddr))
 	msg.WriteString(fmt.Sprintf("To: %s\r\n", strings.Join(recipients, ", ")))
