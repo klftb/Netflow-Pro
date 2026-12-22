@@ -62,9 +62,15 @@
             <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
               <div>
                 <span class="badge me-2" :class="severityBadge(ev.severity)">{{ ev.severity }}</span>
-                <span v-if="ev.type === 'PORT_SCAN_ATTACK'" class="badge me-2" :class="ev.metrics?.scan_scope === 'external' ? 'bg-danger-subtle text-danger border border-danger' : 'bg-warning-subtle text-warning border border-warning'">
-                  {{ ev.metrics?.scan_scope === 'external' ? '外部扫描源' : '内部扫描源' }}
+                <span v-if="ev.type === 'PORT_SCAN_ATTACK' || ev.type === 'HOST_SWEEP_SCAN'" class="badge me-2" :class="ev.metrics?.scan_scope === 'external' ? 'bg-danger-subtle text-danger border border-danger' : 'bg-warning-subtle text-warning border border-warning'">
+                  {{ ev.type === 'HOST_SWEEP_SCAN' ? (ev.metrics?.scan_scope === 'external' ? '外部水平扫' : '内部水平扫') : (ev.metrics?.scan_scope === 'external' ? '外部扫描源' : '内部扫描源') }}
                 </span>
+                <span v-else-if="ev.type === 'FLOOD_OR_TUNNEL' && ev.metrics?.signal_kind" class="badge me-2 bg-danger-subtle text-danger border border-danger">
+                  {{ ev.metrics.signal_kind === 'SYN_FLOOD' ? 'SYN 洪泛' : (ev.metrics.signal_kind === 'UDP_AMPLIFICATION' ? 'UDP 放大反射' : 'ICMP 隧道大包') }}
+                </span>
+                <span v-else-if="ev.type === 'EXPOSURE_HIGH_RISK'" class="badge me-2 bg-danger-subtle text-danger border border-danger">公网暴露</span>
+                <span v-else-if="ev.type === 'EXFILTRATION_UPLOAD'" class="badge me-2 bg-warning-subtle text-warning border border-warning">异常外发</span>
+                <span v-else-if="ev.type === 'SYSTEM_DISK_USAGE'" class="badge me-2 bg-danger-subtle text-danger border border-danger">磁盘水位</span>
                 <span class="badge bg-secondary-subtle text-secondary me-2">{{ ev.type }}</span>
                 <span class="fw-bold">{{ ev.title }}</span>
               </div>
@@ -83,12 +89,12 @@
               (阈值: {{ ev.threshold_value }} {{ ev.unit }}) · 命中 {{ ev.hit_count }} 次
             </div>
 
-            <!-- Port Scan Targets & Sampled Ports (external & internal) -->
-            <div v-if="ev.type === 'PORT_SCAN_ATTACK' && ev.metrics?.scan_targets?.length > 0" class="mb-2">
+            <!-- Port Scan & Host Sweep Targets -->
+            <div v-if="(ev.type === 'PORT_SCAN_ATTACK' || ev.type === 'HOST_SWEEP_SCAN') && ev.metrics?.scan_targets?.length > 0" class="mb-2">
               <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
                 <div class="small fw-bold" :class="ev.metrics?.scan_scope === 'external' ? 'text-danger' : 'text-warning'">
                   <i class="fas fa-bullseye me-1"></i>
-                  {{ ev.metrics?.scan_scope === 'external' ? '外部攻击源扫描的目标地址与端口：' : '内部扫描源探测的目标地址与端口：' }}
+                  {{ ev.type === 'HOST_SWEEP_SCAN' ? '水平扫描命中的目标主机与高危端口：' : (ev.metrics?.scan_scope === 'external' ? '外部攻击源扫描的目标地址与端口：' : '内部扫描源探测的目标地址与端口：') }}
                 </div>
                 <button v-if="ev.source" type="button" class="btn btn-xs btn-outline-danger font-monospace" @click="traceIP(ev.source)">
                   <i class="fas fa-search me-1"></i>排查扫描源 {{ ev.source }}
@@ -137,6 +143,46 @@
               </div>
             </div>
 
+            <!-- Top Exfiltration Peers & Exposure Public Sources -->
+            <div v-else-if="ev.type === 'EXFILTRATION_UPLOAD' && ev.metrics?.top_ext_peers?.length > 0" class="mb-2">
+              <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
+                <div class="small fw-bold text-warning">
+                  <i class="fas fa-upload me-1"></i>外发流量 Top 公网目的 IP（点击可排查外泄源）：
+                </div>
+                <button v-if="ev.source" type="button" class="btn btn-xs btn-outline-warning font-monospace" @click="traceIP(ev.source)">
+                  <i class="fas fa-search me-1"></i>排查内网源 {{ ev.source }}
+                </button>
+              </div>
+              <div class="d-flex flex-wrap gap-2">
+                <button
+                  v-for="peer in ev.metrics.top_ext_peers"
+                  :key="peer.ip"
+                  type="button"
+                  class="btn btn-xs btn-outline-danger font-monospace"
+                  @click="traceIP(peer.ip)"
+                >{{ peer.ip }} · {{ formatBytes(peer.bytes) }} ({{ peer.flows }} 流)</button>
+              </div>
+            </div>
+            <div v-else-if="ev.type === 'EXPOSURE_HIGH_RISK' && ev.metrics?.sample_src_ips?.length > 0" class="mb-2">
+              <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
+                <div class="small fw-bold text-danger">
+                  <i class="fas fa-door-open me-1"></i>成功建立双向回包会话的公网源 IP（暴露端口 {{ ev.metrics.port_label }}）：
+                </div>
+                <button v-if="ev.source" type="button" class="btn btn-xs btn-outline-info font-monospace" @click="traceIP(ev.source)">
+                  <i class="fas fa-search me-1"></i>排查暴露主机 {{ ev.source }}
+                </button>
+              </div>
+              <div class="d-flex flex-wrap gap-2">
+                <button
+                  v-for="srcIp in ev.metrics.sample_src_ips"
+                  :key="srcIp"
+                  type="button"
+                  class="btn btn-xs btn-outline-danger font-monospace"
+                  @click="traceIP(srcIp)"
+                >{{ srcIp }}</button>
+              </div>
+            </div>
+
             <!-- Top Offender Internal IPs -->
             <div v-else-if="ev.top_internal_ips && ev.top_internal_ips.length > 0" class="mb-2">
               <div class="small fw-bold text-warning mb-1">
@@ -158,7 +204,10 @@
               </div>
             </div>
 
-            <div v-if="store.isAdmin.value && ev.status !== 'RESOLVED'" class="d-flex justify-content-end gap-2 mt-2">
+            <div v-if="store.isAdmin.value && ev.status !== 'RESOLVED'" class="d-flex justify-content-end gap-2 mt-2 flex-wrap">
+              <button v-if="canWhitelistAlert(ev)" class="btn btn-xs btn-outline-secondary" @click="whitelistAlertSource(ev)">
+                <i class="fas fa-user-shield me-1"></i>一键加白 {{ ev.source }}
+              </button>
               <button v-if="ev.status === 'OPEN'" class="btn btn-xs btn-outline-warning" @click="updateAlertStatus(ev.id, 'ACKED')">
                 <i class="fas fa-check me-1"></i>确认告警 (Ack)
               </button>
@@ -427,10 +476,15 @@
               </div>
               <div class="col-md-4">
                 <label class="form-label small fw-bold text-muted-custom">检测模型</label>
-                <select v-model="editingRule.rule_type" class="form-select form-select-sm">
+                <select v-model="editingRule.rule_type" class="form-select form-select-sm" @change="onRuleTypeChange">
                   <option value="BANDWIDTH_UTILIZATION">线路带宽利用率 (%)</option>
                   <option value="TRAFFIC_SPIKE">基线突增倍率 (Multiplier)</option>
                   <option value="PORT_SCAN_ATTACK">端口扫描横向探测 (Ports)</option>
+                  <option value="HOST_SWEEP_SCAN">水平扫主机 / 慢速横向扩散 (Hosts)</option>
+                  <option value="EXPOSURE_HIGH_RISK">违规公网暴露 / 双向高危建连 (Sources)</option>
+                  <option value="EXFILTRATION_UPLOAD">异常公网上传 / 静默外泄 (MB)</option>
+                  <option value="FLOOD_OR_TUNNEL">DDoS 洪泛 / 放大反射 & ICMP 隧道 (Pkts)</option>
+                  <option value="SYSTEM_DISK_USAGE">系统与 ClickHouse 磁盘水位 (%)</option>
                   <option value="DEVICE_SILENCE">设备断流静默 (Minutes)</option>
                 </select>
               </div>
@@ -453,6 +507,10 @@
               <div class="col-md-3">
                 <label class="form-label small fw-bold text-muted-custom">抑制冷却(分钟)</label>
                 <input v-model.number="editingRule.cooldown_minutes" type="number" min="1" class="form-control form-control-sm font-monospace" />
+              </div>
+              <div class="col-12">
+                <label class="form-label small fw-bold text-muted-custom">白名单 IP / CIDR（逗号分隔，排除监控机/备份机/合法服务）</label>
+                <input v-model.trim="editingRule.ignore_cidrs" type="text" class="form-control form-control-sm font-monospace" placeholder="例: 10.0.0.10,10.0.2.0/24" />
               </div>
               <div class="col-12 d-flex justify-content-between align-items-center flex-wrap gap-2 mt-2">
                 <div class="form-check form-switch mb-0">
@@ -603,6 +661,11 @@
             </div>
           </div>
 
+          <div class="p-2 rounded" style="background: var(--bg-body); border: 1px solid var(--border-color);">
+            <label class="form-label small fw-bold text-muted-custom mb-1">站点访问地址（用于邮件 / Webhook 直达排查深链）</label>
+            <input v-model.trim="notifySettings.public_base_url" type="text" class="form-control form-control-sm font-monospace" placeholder="例: http://netflow.example.com:8080" />
+          </div>
+
           <div class="d-flex gap-2 mt-auto">
             <button class="btn btn-sm btn-outline-warning flex-grow-1" @click="testNotify"><i class="fas fa-vial me-1"></i>发送测试通知</button>
             <button class="btn btn-sm btn-primary flex-grow-1" @click="saveNotify"><i class="fas fa-save me-1"></i>保存通知设置</button>
@@ -616,7 +679,7 @@
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import * as echarts from 'echarts';
-import { apiJson, apiDownload, formatRateValue, formatTimeLabel, resolveTimeWindow } from '../utils/api';
+import { apiJson, apiDownload, formatBytes, formatRateValue, formatTimeLabel, resolveTimeWindow } from '../utils/api';
 import { useAppStore } from '../store/useAppStore';
 
 const store = useAppStore();
@@ -715,6 +778,48 @@ async function loadRulesAndNotify() {
     if (nRes.code === 0 && nRes.data) notifySettings.value = nRes.data;
   } catch {
     // ignore
+  }
+}
+
+function onRuleTypeChange() {
+  if (!editingRule.value) return;
+  const presets = {
+    BANDWIDTH_UTILIZATION: { metric_unit: 'percent', warning_threshold: 70, critical_threshold: 85, direction: 'max' },
+    TRAFFIC_SPIKE: { metric_unit: 'multiplier', warning_threshold: 3, critical_threshold: 5, direction: 'max' },
+    PORT_SCAN_ATTACK: { metric_unit: 'ports', warning_threshold: 100, critical_threshold: 250, direction: 'outbound' },
+    HOST_SWEEP_SCAN: { metric_unit: 'hosts', warning_threshold: 20, critical_threshold: 50, direction: 'outbound' },
+    EXPOSURE_HIGH_RISK: { metric_unit: 'sources', warning_threshold: 1, critical_threshold: 3, direction: 'inbound' },
+    EXFILTRATION_UPLOAD: { metric_unit: 'MB', warning_threshold: 1024, critical_threshold: 4096, direction: 'outbound' },
+    FLOOD_OR_TUNNEL: { metric_unit: 'pkts', warning_threshold: 5000, critical_threshold: 20000, direction: 'inbound' },
+    SYSTEM_DISK_USAGE: { metric_unit: 'percent', warning_threshold: 80, critical_threshold: 90, direction: 'all' },
+    DEVICE_SILENCE: { metric_unit: 'minutes', warning_threshold: 5, critical_threshold: 15, direction: 'all' }
+  };
+  const p = presets[editingRule.value.rule_type];
+  if (p) Object.assign(editingRule.value, p);
+}
+
+function canWhitelistAlert(ev) {
+  if (!ev || !ev.rule_id || !ev.source) return false;
+  const whitelistTypes = ['PORT_SCAN_ATTACK', 'HOST_SWEEP_SCAN', 'EXPOSURE_HIGH_RISK', 'EXFILTRATION_UPLOAD', 'FLOOD_OR_TUNNEL'];
+  return whitelistTypes.includes(ev.type) && /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/.test(String(ev.source).trim());
+}
+
+async function whitelistAlertSource(ev) {
+  if (!canWhitelistAlert(ev)) return;
+  if (!confirm(`确认将 ${ev.source} 加入规则「${ev.rule_name || ev.rule_id}」的白名单吗？后续将不再触发此 IP 的告警。`)) return;
+  try {
+    const res = await apiJson(`/alerts/rules/${encodeURIComponent(ev.rule_id)}/ignore`, {
+      method: 'POST',
+      body: JSON.stringify({ ip: String(ev.source).trim() })
+    });
+    if (res.code === 0) {
+      store.showToast(res.message || `已将 ${ev.source} 加入白名单`, 'success');
+      if (subTab.value === 'rules') loadRulesAndNotify();
+    } else {
+      store.showToast(res.message || '加白失败', 'danger');
+    }
+  } catch (e) {
+    store.showToast(`加白失败: ${e.message}`, 'danger');
   }
 }
 

@@ -103,84 +103,174 @@ func (r *ClickHouseRepo) ensureAlertTables(ctx context.Context) error {
 		return fmt.Errorf("create alert_events table: %w", err)
 	}
 
-	var ruleCount uint64
-	_ = r.conn.QueryRow(ctx, "SELECT count() FROM ntopng.alert_rules FINAL").Scan(&ruleCount)
-	if ruleCount == 0 {
-		sysCfg, _ := r.GetSystemConfigs(ctx)
-		scanThresh := 100.0
-		if v, err := strconv.ParseFloat(sysCfg["port_scan_threshold"], 64); err == nil && v >= 10 {
-			scanThresh = v
+	existingIDs := make(map[string]bool)
+	if idRows, qErr := r.conn.Query(ctx, "SELECT id FROM ntopng.alert_rules FINAL"); qErr == nil {
+		for idRows.Next() {
+			var id string
+			if idRows.Scan(&id) == nil {
+				existingIDs[id] = true
+			}
 		}
-		silenceMin := 5.0
-		if v, err := strconv.ParseFloat(sysCfg["silence_minutes"], 64); err == nil && v >= 1 {
-			silenceMin = v
-		}
+		_ = idRows.Close()
+	}
 
-		defaults := []model.AlertRule{
-			{
-				ID:                "builtin-line-bandwidth",
-				Name:              "线路高带宽利用率告警 (自动归因最大内网IP)",
-				RuleType:          "BANDWIDTH_UTILIZATION",
-				Enabled:           true,
-				Direction:         "max",
-				MetricUnit:        "percent",
-				WarningThreshold:  70,
-				CriticalThreshold: 85,
-				MinBaselineMbps:   20,
-				DurationChecks:    1,
-				CooldownMinutes:   10,
-				NotifyEnabled:     true,
-				Description:       "监测各线路入/出方向带宽利用率(%)，超限即触发告警并自动定位该线路消费流量最多的 Top 5 内网 IP",
-			},
-			{
-				ID:                "builtin-traffic-spike",
-				Name:              "线路突发流量基线偏离告警",
-				RuleType:          "TRAFFIC_SPIKE",
-				Enabled:           true,
-				Direction:         "max",
-				MetricUnit:        "multiplier",
-				WarningThreshold:  3.0,
-				CriticalThreshold: 5.0,
-				MinBaselineMbps:   50,
-				DurationChecks:    1,
-				CooldownMinutes:   15,
-				NotifyEnabled:     true,
-				Description:       "实时速率较过去 24 小时均线暴涨 >=3倍(Warn) / >=5倍(Critical) 且达到底噪门槛时触发，同样自动定位最大内网 IP",
-			},
-			{
-				ID:                "builtin-port-scan",
-				Name:              "单源端口扫描 / 横向渗透告警",
-				RuleType:          "PORT_SCAN_ATTACK",
-				Enabled:           true,
-				Direction:         "outbound",
-				MetricUnit:        "ports",
-				WarningThreshold:  scanThresh,
-				CriticalThreshold: math.Max(scanThresh*2.5, 250),
-				MinBaselineMbps:   0,
-				DurationChecks:    1,
-				CooldownMinutes:   10,
-				NotifyEnabled:     true,
-				Description:       "单源 IP 在 2 分钟内探测目的端口数达到阈值时触发，支持排除内网漏洞扫描器白名单",
-			},
-			{
-				ID:                "builtin-device-silence",
-				Name:              "单设备 NetFlow/sFlow 断流告警",
-				RuleType:          "DEVICE_SILENCE",
-				Enabled:           true,
-				Direction:         "all",
-				MetricUnit:        "minutes",
-				WarningThreshold:  silenceMin,
-				CriticalThreshold: silenceMin * 3,
-				MinBaselineMbps:   0,
-				DurationChecks:    1,
-				CooldownMinutes:   15,
-				NotifyEnabled:     true,
-				Description:       "逐台检查已纳管 Exporter 设备最近流上报时间，避免单台防火墙/交换机掉线被其他设备掩盖",
-			},
+	sysCfg, _ := r.GetSystemConfigs(ctx)
+	scanThresh := 100.0
+	if v, err := strconv.ParseFloat(sysCfg["port_scan_threshold"], 64); err == nil && v >= 10 {
+		scanThresh = v
+	}
+	silenceMin := 5.0
+	if v, err := strconv.ParseFloat(sysCfg["silence_minutes"], 64); err == nil && v >= 1 {
+		silenceMin = v
+	}
+
+	defaults := []model.AlertRule{
+		{
+			ID:                "builtin-line-bandwidth",
+			Name:              "线路高带宽利用率告警 (自动归因最大内网IP)",
+			RuleType:          "BANDWIDTH_UTILIZATION",
+			Enabled:           true,
+			Direction:         "max",
+			MetricUnit:        "percent",
+			WarningThreshold:  70,
+			CriticalThreshold: 85,
+			MinBaselineMbps:   20,
+			DurationChecks:    1,
+			CooldownMinutes:   10,
+			NotifyEnabled:     true,
+			Description:       "监测各线路入/出方向带宽利用率(%)，超限即触发告警并自动定位该线路消费流量最多的 Top 5 内网 IP",
+		},
+		{
+			ID:                "builtin-traffic-spike",
+			Name:              "线路突发流量基线偏离告警",
+			RuleType:          "TRAFFIC_SPIKE",
+			Enabled:           true,
+			Direction:         "max",
+			MetricUnit:        "multiplier",
+			WarningThreshold:  3.0,
+			CriticalThreshold: 5.0,
+			MinBaselineMbps:   50,
+			DurationChecks:    1,
+			CooldownMinutes:   15,
+			NotifyEnabled:     true,
+			Description:       "实时速率较过去 24 小时均线暴涨 >=3倍(Warn) / >=5倍(Critical) 且达到底噪门槛时触发，同样自动定位最大内网 IP",
+		},
+		{
+			ID:                "builtin-port-scan",
+			Name:              "单源端口扫描 / 横向渗透告警",
+			RuleType:          "PORT_SCAN_ATTACK",
+			Enabled:           true,
+			Direction:         "outbound",
+			MetricUnit:        "ports",
+			WarningThreshold:  scanThresh,
+			CriticalThreshold: math.Max(scanThresh*2.5, 250),
+			MinBaselineMbps:   0,
+			DurationChecks:    1,
+			CooldownMinutes:   10,
+			NotifyEnabled:     true,
+			Description:       "单源 IP 在 2 分钟内探测目的端口数达到阈值时触发，支持排除内网漏洞扫描器白名单",
+		},
+		{
+			ID:                "builtin-device-silence",
+			Name:              "单设备 NetFlow/sFlow 断流告警",
+			RuleType:          "DEVICE_SILENCE",
+			Enabled:           true,
+			Direction:         "all",
+			MetricUnit:        "minutes",
+			WarningThreshold:  silenceMin,
+			CriticalThreshold: silenceMin * 3,
+			MinBaselineMbps:   0,
+			DurationChecks:    1,
+			CooldownMinutes:   15,
+			NotifyEnabled:     true,
+			Description:       "逐台检查已纳管 Exporter 设备最近流上报时间，避免单台防火墙/交换机掉线被其他设备掩盖",
+		},
+		{
+			ID:                "builtin-host-sweep",
+			Name:              "水平扫主机 / 慢速横向扩散告警 (15m)",
+			RuleType:          "HOST_SWEEP_SCAN",
+			Enabled:           true,
+			Direction:         "outbound",
+			MetricUnit:        "hosts",
+			WarningThreshold:  20,
+			CriticalThreshold: 50,
+			MinBaselineMbps:   0,
+			DurationChecks:    1,
+			CooldownMinutes:   10,
+			NotifyEnabled:     true,
+			Description:       "15 分钟内单源针对同一高危 TCP 端口 (22/23/135/139/445/1433/3306/3389/5432/5900/5985/5986/6379/27017) 触达多台主机时触发（排除 ICMP 巡检噪声）",
+		},
+		{
+			ID:                "builtin-exposure-risk",
+			Name:              "违规公网暴露告警 (高危端口双向建连)",
+			RuleType:          "EXPOSURE_HIGH_RISK",
+			Enabled:           true,
+			Direction:         "inbound",
+			MetricUnit:        "sources",
+			WarningThreshold:  1,
+			CriticalThreshold: 3,
+			MinBaselineMbps:   0,
+			DurationChecks:    1,
+			CooldownMinutes:   15,
+			NotifyEnabled:     true,
+			Description:       "5 分钟内检测到公网源成功与内网高危端口建立双向回包会话 (rev pkts>=2) 时触发，自动过滤被拦截的单向扫描",
+		},
+		{
+			ID:                "builtin-exfil-upload",
+			Name:              "异常公网上传 / 静默外泄告警 (15m)",
+			RuleType:          "EXFILTRATION_UPLOAD",
+			Enabled:           true,
+			Direction:         "outbound",
+			MetricUnit:        "MB",
+			WarningThreshold:  1024,
+			CriticalThreshold: 4096,
+			MinBaselineMbps:   0,
+			DurationChecks:    1,
+			CooldownMinutes:   15,
+			NotifyEnabled:     true,
+			Description:       "15 分钟内单内网主机向公网累计上传超阈值且上行>=下行 2 倍时触发，可在白名单中排除合法备份/FTP 服务器",
+		},
+		{
+			ID:                "builtin-flood-tunnel",
+			Name:              "DDoS 洪泛 / 放大反射 & ICMP 隧道告警 (2m)",
+			RuleType:          "FLOOD_OR_TUNNEL",
+			Enabled:           true,
+			Direction:         "inbound",
+			MetricUnit:        "pkts",
+			WarningThreshold:  5000,
+			CriticalThreshold: 20000,
+			MinBaselineMbps:   0,
+			DurationChecks:    1,
+			CooldownMinutes:   5,
+			NotifyEnabled:     true,
+			Description:       "2 分钟内检测纯 SYN 洪泛 (均包<=120B)、外部 UDP 反射放大 (53/123/1900/11211/389/161 均包>=350B) 及 ICMP 隧道大包 (均包>=250B，阈值按 1/10 计算，最低 200 pkts)",
+		},
+		{
+			ID:                "builtin-system-disk",
+			Name:              "系统与 ClickHouse 磁盘水位自监控告警",
+			RuleType:          "SYSTEM_DISK_USAGE",
+			Enabled:           true,
+			Direction:         "all",
+			MetricUnit:        "percent",
+			WarningThreshold:  80,
+			CriticalThreshold: 90,
+			MinBaselineMbps:   0,
+			DurationChecks:    1,
+			CooldownMinutes:   30,
+			NotifyEnabled:     true,
+			Description:       "定时检测根分区 (/) 与 ClickHouse 数据目录 (/var/lib/clickhouse) 磁盘使用率，提前预警防止爆盘断流",
+		},
+	}
+	inserted := false
+	for _, rule := range defaults {
+		if existingIDs[rule.ID] {
+			continue
 		}
-		for _, rule := range defaults {
-			_ = r.SaveAlertRule(ctx, rule)
+		if err := r.SaveAlertRule(ctx, rule); err == nil {
+			inserted = true
 		}
+	}
+	if inserted {
 		_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.alert_rules FINAL")
 	}
 	return nil

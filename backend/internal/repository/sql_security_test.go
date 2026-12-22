@@ -308,3 +308,26 @@ func TestApplyDeviceOverviewTotals_NoDoubleCount(t *testing.T) {
 		t.Fatalf("expected zero totals when hasDedup=false, got (%d, %d)", dev.TotalBytes, dev.TotalFlows)
 	}
 }
+
+func TestFilterConfirmedExposures_ExactTupleAndServerReply(t *testing.T) {
+	// 1. Real external RDP hit with exact 4-tuple reverse reply -> must trigger
+	realRDP := exposureCandidate{srcIP: "203.0.113.10", srcPort: 54321, dstIP: "10.0.10.5", dstPort: 3389, flows: 3, bytesSum: 9000, expIP: "198.51.100.1"}
+	// 2. Unrelated HTTPS reply must NOT count as reverse packets for 3389 (only exact 4-tuple matches)
+	oneWayScan := exposureCandidate{srcIP: "203.0.113.20", srcPort: 45678, dstIP: "10.0.10.6", dstPort: 3389, flows: 1, bytesSum: 60, expIP: "198.51.100.1"}
+	// 3. Non-standard external app server replying to >=3 ephemeral ports on internal client -> must suppress
+	nonStdReply := exposureCandidate{srcIP: "203.0.113.30", srcPort: 9443, dstIP: "10.0.10.7", dstPort: 3389, flows: 1, bytesSum: 9400, expIP: "198.51.100.1"}
+
+	revMap := map[string]uint64{
+		exposureTupleKey("10.0.10.5", 3389, "203.0.113.10", 54321): 24,
+		exposureTupleKey("10.0.10.6", 443, "203.0.113.20", 12345):  805, // wrong port pair
+		exposureTupleKey("10.0.10.7", 3389, "203.0.113.30", 9443):  13,
+	}
+	serverReplies := map[string]bool{
+		"203.0.113.30:9443|10.0.10.7": true,
+	}
+
+	hits := filterConfirmedExposures([]exposureCandidate{realRDP, oneWayScan, nonStdReply}, revMap, serverReplies)
+	if len(hits) != 1 || hits[0].DstIP != "10.0.10.5" || hits[0].RevPackets != 24 {
+		t.Fatalf("expected only realRDP (24 rev pkts), got: %+v", hits)
+	}
+}

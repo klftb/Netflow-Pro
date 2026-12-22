@@ -129,7 +129,21 @@ export function switchNav(nav, updateHash = true) {
 export function syncRouteFromHash() {
   if (typeof window === 'undefined') return;
   const h = (window.location.hash || '').replace(/^#\/?/, '').trim();
-  const base = h.split('?')[0];
+  const [base, hashQuery] = h.split('?');
+  const searchParams = new URLSearchParams(hashQuery || window.location.search || '');
+  const deepIp = (searchParams.get('ip') || '').trim();
+  const deepRange = (searchParams.get('range') || '').trim();
+  if (deepIp) {
+    state.quickHeaderIp = deepIp;
+    state.pendingIpInspectorTarget = {
+      ip: deepIp,
+      timeRange: deepRange || '6h',
+      customTime: null,
+      exporterIp: ''
+    };
+    switchNav('alerts', false);
+    return;
+  }
   if (VALID_NAVS.includes(base)) {
     switchNav(base, false);
   }

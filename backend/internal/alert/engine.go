@@ -119,12 +119,17 @@ func (e *Engine) ReloadFromDB(ctx context.Context) {
 	if smtpTLS == "" {
 		smtpTLS = "starttls"
 	}
+	publicBaseURL := strings.TrimRight(strings.TrimSpace(sysCfg["public_base_url"]), "/")
+	if publicBaseURL == "" {
+		publicBaseURL = strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/")
+	}
 	e.notifyCfg = model.NotifySettings{
 		Enabled:         sysCfg["notify_enabled"] == "true",
 		Channel:         sysCfg["notify_channel"],
 		WebhookURL:      sysCfg["notify_webhook_url"],
 		WebhookSecret:   sysCfg["notify_webhook_secret"],
 		NotifyOnResolve: sysCfg["notify_on_resolve"] != "false",
+		PublicBaseURL:   publicBaseURL,
 		EmailEnabled:    sysCfg["notify_email_enabled"] == "true",
 		SMTPHost:        sysCfg["notify_smtp_host"],
 		SMTPPort:        smtpPort,
@@ -457,6 +462,16 @@ func (e *Engine) EvaluateOnce() {
 			if needPortScan {
 				e.evalPortScanRule(ctx, rule, activeKeys)
 			}
+		case "HOST_SWEEP_SCAN":
+			e.evalHostSweepRule(ctx, rule, activeKeys)
+		case "EXPOSURE_HIGH_RISK":
+			e.evalExposureRule(ctx, rule, extraCIDRs, activeKeys)
+		case "EXFILTRATION_UPLOAD":
+			e.evalExfiltrationRule(ctx, rule, extraCIDRs, activeKeys)
+		case "FLOOD_OR_TUNNEL":
+			e.evalFloodTunnelRule(ctx, rule, extraCIDRs, activeKeys)
+		case "SYSTEM_DISK_USAGE":
+			e.evalSystemDiskRule(ctx, rule, activeKeys)
 		case "DEVICE_SILENCE":
 			if needSilence {
 				e.evalSilenceRule(ctx, rule, activeKeys)

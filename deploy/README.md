@@ -2,7 +2,7 @@
 
 > **发布版本**: `v2.1` | **更新日期**: `2026-12-22`  
 > **核心改进**:  
-> - **v2.1（含 2026-12-22 稳定性与精度更新）**: 趋势图 CIDR 超网折叠优化（SQL 体积缩减 96%，24h 单设备从超时恢复至 ~1.2s）+ 单次 `timeSlots` 计算 + `rows.Err()` 透传；趋势图支持横向框选时间联动刷新桑基图与 TopN；TopN「对象 / 标识」完整双行展示且下钻 IP 透传时间窗口与设备过滤；告警新增 SMTP 邮件告警通道（支持 `none` 内网中继 `PLAIN/LOGIN` 及 `starttls`/`ssl` 严格 TLS 校验）、规则一键开启/关闭开关、外部/内部扫描目标 IP 与端口明细及反向回包误报过滤；修复设备总览 24h 总量/流数跨口翻倍累加并增加 `VLAN/内网`、`VPN/隧道`、`未收录`、`WAN/专线` 接口徽标；修复 Kafka 卷挂载与 `6h` / `1 GiB` per partition 磁盘上限保护，收敛 `flows_raw` `14d` / `flows_5m` `180d` TTL，全站默认面板窗口统一为 `6H`；修复侧边栏折叠文字溢出与 ECharts Y 轴标签裁剪；LibreNMS 设备名/接口备注 (`ifAlias`) 同步防覆写与 `init_clickhouse.sql` 幂等保护；NetBox 4.x `scope`/`vrf` 兼容 + `?fields=` / `?last_updated__gte=` 增量游标同步 + `/core/object-changes/` 删除对账 + `subnets-summary` 30s 内存 TTL 缓存（增量同步 ~168ms、缓存读取 ~5ms）。
+> - **v2.1（含 2026-12-22 稳定性、精度与安全雷达更新）**: 趋势图 CIDR 超网折叠优化（SQL 体积缩减 96%，24h 单设备从超时恢复至 ~1.2s）+ 单次 `timeSlots` 计算 + `rows.Err()` 透传；趋势图支持横向框选时间联动刷新桑基图与 TopN；TopN「对象 / 标识」完整双行展示且下钻 IP 透传时间窗口与设备过滤；告警新增 SMTP 邮件告警通道（支持 `none` 内网中继 `PLAIN/LOGIN` 及 `starttls`/`ssl` 严格 TLS 校验）、规则一键开启/关闭开关、**外部/内部扫描目标 IP 与端口明细及反向回包误报过滤**、**水平扫主机 (`HOST_SWEEP_SCAN`) / 违规公网暴露四元组校验 (`EXPOSURE_HIGH_RISK`) / 异常公网上传 (`EXFILTRATION_UPLOAD`) / 洪泛反射与 ICMP 隧道 (`FLOOD_OR_TUNNEL`) / 磁盘水位自监控 (`SYSTEM_DISK_USAGE`)**、**告警卡片一键加白 & 通知直达排查深链**；采集器增加时间戳钳制防止未来脏分区；固化完整 `go.sum` 支持离线复现构建；修复设备总览 24h 总量/流数跨口翻倍累加并增加接口类型徽标；修复 Kafka 卷挂载与容量上限保护，收敛 `flows_raw` `14d` / `flows_5m` `180d` TTL，默认面板窗口统一为 `6H`。
 > - **v2.0 性能规模化与企业级治理 (Phase 2 + Phase 3)**: 设备总览后台 Worker Pool 并发缓存（8 Worker + `flows_5m`），Kafka 3.7 KRaft 削峰缓冲闭环，CIDR 精准内网判别、TopN 源/目的/会话对切换、动态 `app_mapping` 下拉、五元组真分页 + CSV 导出 + 值守自动刷新 + 基线对比曲线；Vue 3 + Vite 全模块离线前端经 Go `embed.FS` 内嵌单二进制发布（零外部 CDN + `'self'` CSP），RBAC 视图隔离与强密码策略，`ntopng.audit_logs` 操作审计与行级数据分权，NetBox 部门/Site 联动 95 峰值计费报表（CSV/HTML/PDF 导出及 Webhook 定时推送）。
 
 ---
@@ -780,6 +780,14 @@ bash /root/deploy_phase3/upgrade_phase3.sh
 
 ### v2.1 后续稳定性与精度更新（2026-12-22）
 #### 新增与增强
+- **第一批高回报安全告警规则（零 DDL，幂等补种内置规则）**：
+  - `HOST_SWEEP_SCAN`（`builtin-host-sweep`）：15 分钟内单源针对同一高危 TCP 端口（`22/23/135/139/445/1433/3306/3389/5432/5900/5985/5986/6379/27017`）探测多台主机（默认 `20 / 50 hosts`，排除 ICMP 巡检噪声）。
+  - `EXPOSURE_HIGH_RISK`（`builtin-exposure-risk`）：5 分钟内公网源向内网高危 TCP 端口发起连接，严格排除常见公网服务源端口，校验**精确四元组反向回包 `rev_pkts >= 2`** 并过滤远端多连接服务器回包（默认 `1 / 3 sources`）。
+  - `EXFILTRATION_UPLOAD`（`builtin-exfil-upload`）：15 分钟内内网主机向公网累计上传超阈值且上行 ≥ 下行 2 倍（默认 `1024 / 4096 MB`），附带 Top 5 外发公网目的 IP。
+  - `FLOOD_OR_TUNNEL`（`builtin-flood-tunnel`）：2 分钟内监测 `SYN_FLOOD`（纯 SYN 无 ACK，注：仅对上报非零 `tcp_flags` 的设备有效）、`UDP_AMPLIFICATION`（外部 `53/123/1900/11211/389/161` 均包 ≥350B）及 `ICMP_TUNNEL`（均包 ≥250B，阈值按 1/10 最低 `200 pkts`）。
+  - `SYSTEM_DISK_USAGE`（`builtin-system-disk`）：定时检查 `/` 与 `/var/lib/clickhouse` 磁盘使用率（默认 `80% / 90%`），提前预警防止爆盘断流。
+- **告警卡片「一键加白」与通知直达排查深链**：新增 `POST /api/v1/alerts/rules/:id/ignore`（仅管理员，校验 IP/CIDR 并热重载），告警卡片提供「一键加白」按钮与规则弹窗白名单输入框；通知设置支持配置 `public_base_url`（或环境变量 `PUBLIC_BASE_URL`），Webhook 与邮件自动附带 `#/alerts?ip=<IP>&range=6h` 直达链接。
+- **采集器时间戳钳制**：`deploy/collector/flow_collector.py` 新增 `clamp_flow_timestamps`，将越界时间戳（`> now + 10m` 或 `< now - 7d`）钳制回接收时间，防止时钟漂移污染长期分区。
 - **扫描告警目标与端口明细**：外部扫描告警与内部扫描告警均补充被扫描目标 IP 及抽样协议/端口清单（复用 `metrics_json` 存储，零 DDL 变更），并在 Webhook Markdown、HTML 邮件卡片与 Web 告警详情表格中展示，支持点击目标 IP 或扫描源一键下钻 IP 画像排查。
 - **接口类型可视化徽标**：设备接口监控列表新增 `VLAN/内网`、`VPN/隧道`、`未收录`、`WAN/专线` 徽标，并修复设备卡片 `入向 Tx/Rx` 标签笔误为 `入向 Rx` 及补充 `24h 总量` 去重说明提示，避免将逻辑子接口与物理 WAN 口混淆。
 - **默认 `6H` 面板窗口**：大屏、流量分析、告警 IP 排查及前端 API 工具默认查询时间窗口统一调整为 `6H`，兼顾首屏加载性能与近期异常排查。
@@ -788,7 +796,7 @@ bash /root/deploy_phase3/upgrade_phase3.sh
 - **设备总览 24h 总量/流数去重修复**：`QueryDeviceOverview` 改为在单遍 `flows_5m` `arrayJoin` 中新增 `if_index = 0` 设备级汇总行计算真实去重 `TotalBytes` / `TotalFlows`（每条流仅计一次，消除跨 LAN/WAN 双口转发导致的约 2 倍累加）；单接口双向统计与设备 `TotalRxBps` / `TotalTxBps` 口径保持不变，并补充单元测试 `TestApplyDeviceOverviewTotals_NoDoubleCount`。
 - **扫描告警反向回包误报过滤**：`QueryPortScanSources` 新增 `fetchReversePairStats` 与 `isReverseReplyTraffic` 4 重判定（反向流比例、端口基数镜像匹配、高位临时目的端口中位数及回包平均包数），抑制镜像回包导致的伪“外部扫描”，同时保留真实客户端发起方与单向扫描/RST 扫描告警。
 - **Kafka 持久化卷与磁盘容量上限修复**：修复 `docker-compose.yml` 中 `apache/kafka:3.7.0` 默认写入容器 `/tmp/kafka-logs` 导致根分区打满断流的问题，显式配置 `KAFKA_LOG_DIRS=/var/lib/kafka/data` 绑定持久化卷、`KAFKA_AUTO_CREATE_TOPICS_ENABLE=true`，并设置 `6h` 保留期、单分区 `1 GiB`（4 分区约 `4 GiB` 上限）、`128 MiB` 分段、`60s` 清理检查周期及 Docker `json-file` 日志轮转（`50m × 3`）。
-- **ClickHouse TTL 容量基线收敛**：`clickhouse_schema.sql` 与 `deploy/sql/init_clickhouse.sql` 将 `flows_raw` TTL 由 `30 DAY` 调整为 `14 DAY`、`flows_5m` TTL 由 `365 DAY` 调整为 `180 DAY`，避免小容量根分区长期堆积溢满。
+- **ClickHouse TTL 容量基线收敛与 `go.sum` 固化**：`clickhouse_schema.sql` 与 `deploy/sql/init_clickhouse.sql` 将 `flows_raw` TTL 由 `30 DAY` 调整为 `14 DAY`、`flows_5m` TTL 由 `365 DAY` 调整为 `180 DAY`；同步固化完整 `backend/go.sum`（含 `kafka-go` 与最新 `clickhouse-go/v2`），便于离线可复现构建。
 
 ### v2.1（2026-12-21）
 #### 新增功能

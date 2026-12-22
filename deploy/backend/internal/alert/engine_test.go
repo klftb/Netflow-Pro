@@ -456,3 +456,98 @@ func TestPortScanAlertEvent_ExternalAndInternalTargets(t *testing.T) {
 		t.Fatalf("expected both victim IPs in internal scan description, got: %s", intEv.Description)
 	}
 }
+
+func TestBatch1SecurityAlertEventsAndNotifications(t *testing.T) {
+	// 1. Host sweep (internal horizontal SMB spread)
+	sweepRule := model.AlertRule{ID: "builtin-host-sweep", Name: "水平扫主机告警", RuleType: "HOST_SWEEP_SCAN", WarningThreshold: 20, CriticalThreshold: 50}
+	sweepEv := buildHostSweepAlertEvent(sweepRule, model.HostSweepHit{
+		SrcIP: "10.0.5.10", Proto: 6, DstPort: 445, TargetCount: 25, FlowCount: 120, TotalBytes: 20480, ExporterIP: "198.51.100.1",
+		Targets: []model.PortScanTarget{{TargetIP: "10.0.5.21", ScannedPorts: 1, SamplePorts: []string{"TCP/445"}}},
+	}, "sw-1", SeverityHigh, 20, nil)
+	if !strings.Contains(sweepEv.Title, "内部水平扫描告警") || sweepEv.Metrics["port_label"] != "TCP/445" {
+		t.Fatalf("unexpected sweep event: %+v", sweepEv)
+	}
+	raw, _ := json.Marshal(sweepEv.Metrics)
+	_ = json.Unmarshal(raw, &sweepEv.Metrics)
+	_, swMD := formatAlertMarkdown(sweepEv, false)
+	_, swHTML := formatAlertHTML(sweepEv, false)
+	if !strings.Contains(swMD, "水平扫描目标主机与端口") || !strings.Contains(swHTML, "10.0.5.21") {
+		t.Fatalf("missing sweep targets in notifications:\nmd=%s\nhtml=%s", swMD, swHTML)
+	}
+
+	// 2. High-risk public exposure (bidirectional confirmed)
+	expRule := model.AlertRule{ID: "builtin-exposure-risk", Name: "违规公网暴露告警", RuleType: "EXPOSURE_HIGH_RISK", WarningThreshold: 1, CriticalThreshold: 3}
+	expEv := buildExposureAlertEvent(expRule, model.ExposureHit{
+		DstIP: "10.0.10.8", DstPort: 3389, Proto: 6, ExternalSrcCount: 2, FlowCount: 18, TotalBytes: 51200, RevPackets: 94, ExporterIP: "198.51.100.1",
+		SampleSrcIPs: []string{"203.0.113.10", "203.0.113.20"},
+	}, "ex-1", SeverityHigh, 1, nil)
+	raw, _ = json.Marshal(expEv.Metrics)
+	_ = json.Unmarshal(raw, &expEv.Metrics)
+	_, exMD := formatAlertMarkdown(expEv, false)
+	_, exHTML := formatAlertHTML(expEv, false)
+	if !strings.Contains(exMD, "203.0.113.10") || !strings.Contains(exHTML, "203.0.113.20") || !strings.Contains(expEv.Description, "TCP/3389") {
+		t.Fatalf("missing exposure details:\ndesc=%s\nmd=%s\nhtml=%s", expEv.Description, exMD, exHTML)
+	}
+
+	// 3. Exfiltration upload (outbound ratio >= 2x)
+	exfRule := model.AlertRule{ID: "builtin-exfil-upload", Name: "异常公网上传告警", RuleType: "EXFILTRATION_UPLOAD", WarningThreshold: 1024, CriticalThreshold: 4096}
+	exfEv := buildExfiltrationAlertEvent(exfRule, model.ExfiltrationHit{
+		SrcIP: "10.0.6.42", UploadBytes: 2 * 1024 * 1024 * 1024, DownloadBytes: 200 * 1024 * 1024, Ratio: 10.24, ExtPeerCount: 3, FlowCount: 420, ExporterIP: "198.51.100.1",
+		TopPeers: []model.ExfilPeerItem{{IP: "198.51.100.77", Bytes: 1500 * 1024 * 1024, Flows: 300}},
+	}, "ef-1", SeverityHigh, 1024, nil)
+	raw, _ = json.Marshal(exfEv.Metrics)
+	_ = json.Unmarshal(raw, &exfEv.Metrics)
+	_, efMD := formatAlertMarkdown(exfEv, false)
+	_, efHTML := formatAlertHTML(exfEv, false)
+	if !strings.Contains(efMD, "198.51.100.77") || !strings.Contains(efHTML, "Top 外发公网目的 IP") {
+		t.Fatalf("missing exfil peer details:\nmd=%s\nhtml=%s", efMD, efHTML)
+	}
+
+	// 4. Flood & ICMP tunnel signals
+	flRule := model.AlertRule{ID: "builtin-flood-tunnel", Name: "DDoS与ICMP隧道告警", RuleType: "FLOOD_OR_TUNNEL", WarningThreshold: 5000, CriticalThreshold: 20000}
+	synEv := buildFloodTunnelAlertEvent(flRule, model.FloodTunnelHit{
+		SignalKind: "SYN_FLOOD", DstIP: "10.0.10.5", Port: 443, Proto: 6, Packets: 12000, Bytes: 720000, AvgPktBytes: 60, FlowCount: 4000, ExporterIP: "198.51.100.1",
+	}, "fl-syn", SeverityHigh, 5000, nil)
+	ampEv := buildFloodTunnelAlertEvent(flRule, model.FloodTunnelHit{
+		SignalKind: "UDP_AMPLIFICATION", DstIP: "10.0.10.6", Port: 53, Proto: 17, Packets: 25000, Bytes: 25000000, AvgPktBytes: 1000, FlowCount: 500, ExporterIP: "198.51.100.1",
+	}, "fl-amp", SeverityCritical, 20000, nil)
+	icmpEv := buildFloodTunnelAlertEvent(flRule, model.FloodTunnelHit{
+		SignalKind: "ICMP_TUNNEL", SrcIP: "10.0.10.9", DstIP: "203.0.113.99", Proto: 1, Packets: 650, Bytes: 650000, AvgPktBytes: 1000, FlowCount: 12, ExporterIP: "198.51.100.1",
+	}, "fl-icmp", SeverityHigh, 500, nil)
+	if !strings.Contains(synEv.Title, "SYN Flood") || !strings.Contains(ampEv.Title, "UDP 反射放大") || !strings.Contains(icmpEv.Title, "ICMP 隧道") {
+		t.Fatalf("unexpected flood/tunnel titles: %q | %q | %q", synEv.Title, ampEv.Title, icmpEv.Title)
+	}
+	if len(icmpEv.TopInternalIPs) != 1 || icmpEv.TopInternalIPs[0].IP != "10.0.10.9" {
+		t.Fatalf("expected internal ICMP source attributed, got %+v", icmpEv.TopInternalIPs)
+	}
+}
+
+func TestParseDFMaxUsagePctAndDeepLink(t *testing.T) {
+	dfOut := `Filesystem      Size  Used Avail Use% Mounted on
+/dev/mapper/rl-root  89G   45G   44G  51% /
+/dev/sdb1           500G  425G   75G  85% /var/lib/clickhouse`
+	pct, mount, detail := parseDFMaxUsagePct(dfOut)
+	if pct != 85 || mount != "/var/lib/clickhouse" || !strings.Contains(detail, "425G") {
+		t.Fatalf("unexpected df parse result: pct=%v mount=%q detail=%q", pct, mount, detail)
+	}
+
+	ev := model.AlertEvent{
+		Type:     "EXFILTRATION_UPLOAD",
+		Severity: SeverityHigh,
+		Source:   "10.0.6.42",
+		Title:    "异常外发",
+		LastSeen: "2026-12-22 15:10:00",
+	}
+	link := buildInspectorDeepLink("http://netflow.example.com:8080/", ev)
+	if link != "http://netflow.example.com:8080/#/alerts?ip=10.0.6.42&range=6h" {
+		t.Fatalf("unexpected deep link: %q", link)
+	}
+	_, md := formatAlertMarkdownWithLink(ev, false, "http://netflow.example.com:8080")
+	_, htmlBody := formatAlertHTMLWithLink(ev, false, "http://netflow.example.com:8080")
+	if !strings.Contains(md, "ip=10.0.6.42") || !strings.Contains(htmlBody, "直达 IP 流量画像排查") {
+		t.Fatalf("expected deep link in markdown & html:\nmd=%s\nhtml=%s", md, htmlBody)
+	}
+	if bad := buildInspectorDeepLink("javascript:alert(1)", ev); bad != "" {
+		t.Fatalf("unsafe scheme must be rejected, got %q", bad)
+	}
+}

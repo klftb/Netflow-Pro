@@ -5,7 +5,7 @@ import socket
 import struct
 import time
 import unittest
-from flow_collector import FlowCollector, KafkaFlowWriter
+from flow_collector import FlowCollector, KafkaFlowWriter, clamp_flow_timestamps
 
 
 def _build_eth_vlan_ipv4_tcp(src_ip, dst_ip, src_port, dst_port):
@@ -102,6 +102,21 @@ class TestFlowCollectorPhase1(unittest.TestCase):
         self.assertEqual(f["OUTPUT_SNMP"], 24)
         self.assertEqual(f["IN_BYTES"], 1400 * 1000)
         self.assertEqual(f["IN_PKTS"], 1000)
+
+    def test_timestamp_clamping_drops_future_and_stale(self):
+        now_ts = 1797920000
+        # Future clock drift (e.g. year 2032) must clamp to now
+        fs, ls = clamp_flow_timestamps(1965308446, 1965308450, now_ts)
+        self.assertEqual((fs, ls), (now_ts, now_ts))
+        # Stale timestamp (>7d old) must clamp to now
+        fs2, ls2 = clamp_flow_timestamps(now_ts - 30 * 86400, now_ts - 20, now_ts)
+        self.assertEqual((fs2, ls2), (now_ts, now_ts))
+        # Valid recent range must stay unchanged
+        fs3, ls3 = clamp_flow_timestamps(now_ts - 60, now_ts - 5, now_ts)
+        self.assertEqual((fs3, ls3), (now_ts - 60, now_ts - 5))
+        # Reversed timestamps clamp last_switched >= first_switched
+        fs4, ls4 = clamp_flow_timestamps(now_ts - 10, now_ts - 50, now_ts)
+        self.assertEqual((fs4, ls4), (now_ts - 10, now_ts - 10))
 
 
 class TestKafkaFlowWriter(unittest.TestCase):

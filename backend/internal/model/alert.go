@@ -61,6 +61,64 @@ type PortScanSourceHit struct {
 	Targets      []PortScanTarget
 }
 
+// HostSweepHit represents one source scanning the same high-risk TCP port across many hosts.
+type HostSweepHit struct {
+	SrcIP       string
+	Proto       uint8
+	DstPort     uint16
+	TargetCount uint64
+	FlowCount   uint64
+	TotalBytes  uint64
+	ExporterIP  string
+	Targets     []PortScanTarget
+}
+
+// ExposureHit represents an internal host/port accepting bidirectional traffic from external IPs.
+type ExposureHit struct {
+	DstIP            string
+	DstPort          uint16
+	Proto            uint8
+	ExternalSrcCount uint64
+	FlowCount        uint64
+	TotalBytes       uint64
+	RevPackets       uint64
+	ExporterIP       string
+	SampleSrcIPs     []string
+}
+
+// ExfilPeerItem summarizes an external destination receiving large uploads from an internal host.
+type ExfilPeerItem struct {
+	IP    string `json:"ip"`
+	Bytes uint64 `json:"bytes"`
+	Flows uint64 `json:"flows"`
+}
+
+// ExfiltrationHit represents an internal host with abnormal outbound upload volume to public IPs.
+type ExfiltrationHit struct {
+	SrcIP         string
+	UploadBytes   uint64
+	DownloadBytes uint64
+	Ratio         float64
+	ExtPeerCount  uint64
+	FlowCount     uint64
+	ExporterIP    string
+	TopPeers      []ExfilPeerItem
+}
+
+// FloodTunnelHit captures a SYN flood, UDP amplification, or oversized ICMP tunnel signal.
+type FloodTunnelHit struct {
+	SignalKind  string // SYN_FLOOD, UDP_AMPLIFICATION, ICMP_TUNNEL
+	SrcIP       string
+	DstIP       string
+	Port        uint16
+	Proto       uint8
+	Packets     uint64
+	Bytes       uint64
+	AvgPktBytes float64
+	FlowCount   uint64
+	ExporterIP  string
+}
+
 // AlertEvent represents a persisted alert instance with lifecycle state & Top Internal IP attribution
 type AlertEvent struct {
 	ID              string                 `json:"id"`
@@ -117,6 +175,7 @@ type NotifySettings struct {
 	WebhookURL      string `json:"webhook_url"`
 	WebhookSecret   string `json:"webhook_secret"`
 	NotifyOnResolve bool   `json:"notify_on_resolve"`
+	PublicBaseURL   string `json:"public_base_url"`
 
 	// SMTP Email alerting (can be enabled independently or alongside Webhook)
 	EmailEnabled bool   `json:"email_enabled"`

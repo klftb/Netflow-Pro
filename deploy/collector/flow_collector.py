@@ -97,6 +97,32 @@ FIELD_NAMES = {
 }
 
 
+MAX_FUTURE_SKEW_SEC = 600        # 10 minutes
+MAX_PAST_SKEW_SEC = 7 * 86400    # 7 days
+
+
+def clamp_flow_timestamps(first_sw, last_sw, now_ts, max_future=MAX_FUTURE_SKEW_SEC, max_past=MAX_PAST_SKEW_SEC):
+    """Clamp corrupted/clock-drifted exporter timestamps into [now-7d, now+10m] to prevent bogus partitions."""
+    lo = now_ts - max_past
+    hi = now_ts + max_future
+    try:
+        fs = int(first_sw) if first_sw else 0
+    except (TypeError, ValueError):
+        fs = 0
+    try:
+        ls = int(last_sw) if last_sw else 0
+    except (TypeError, ValueError):
+        ls = 0
+
+    if fs < lo or fs > hi:
+        fs = now_ts
+    if ls < lo or ls > hi:
+        ls = now_ts
+    if ls < fs:
+        ls = fs
+    return fs, ls
+
+
 def flow_to_ch_row(f):
     src_ip = f.get("IPV4_SRC_ADDR") or f.get("IPV6_SRC_ADDR") or ""
     dst_ip = f.get("IPV4_DST_ADDR") or f.get("IPV6_DST_ADDR") or ""
@@ -104,23 +130,13 @@ def flow_to_ch_row(f):
         return None
 
     now_ts = int(time.time())
-    first_sw = f.get("FIRST_SWITCHED")
-    last_sw = f.get("LAST_SWITCHED")
-
-    if not first_sw or first_sw <= 0:
-        first_sw = now_ts
-    if not last_sw or last_sw <= 0:
-        last_sw = first_sw
-    if last_sw < first_sw:
-        last_sw = first_sw
+    first_sw, last_sw = clamp_flow_timestamps(f.get("FIRST_SWITCHED"), f.get("LAST_SWITCHED"), now_ts)
 
     def to_dt(ts):
         try:
-            if 1000000000 <= ts <= 2500000000:
-                return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))
+            return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))
         except Exception:
-            pass
-        return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now_ts))
+            return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now_ts))
 
     return {
         "first_switched": to_dt(first_sw),

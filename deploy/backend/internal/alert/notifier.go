@@ -74,7 +74,7 @@ func SendWebhookNotification(ctx context.Context, cfg model.NotifySettings, ev m
 	}
 
 	targetURL := rawURL
-	payloadBytes, err := buildChannelPayload(channel, cfg.WebhookSecret, ev, isRecovery, &targetURL)
+	payloadBytes, err := buildChannelPayload(channel, cfg.WebhookSecret, ev, isRecovery, &targetURL, cfg.PublicBaseURL)
 	if err != nil {
 		return err
 	}
@@ -124,7 +124,70 @@ func extractScanTargets(ev model.AlertEvent) []model.PortScanTarget {
 	return out
 }
 
+func extractExfilPeers(ev model.AlertEvent) []model.ExfilPeerItem {
+	if ev.Metrics == nil {
+		return nil
+	}
+	raw, ok := ev.Metrics["top_ext_peers"]
+	if !ok || raw == nil {
+		return nil
+	}
+	if typed, ok := raw.([]model.ExfilPeerItem); ok {
+		return typed
+	}
+	buf, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var out []model.ExfilPeerItem
+	if err := json.Unmarshal(buf, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func extractSampleSrcIPs(ev model.AlertEvent) []string {
+	if ev.Metrics == nil {
+		return nil
+	}
+	raw, ok := ev.Metrics["sample_src_ips"]
+	if !ok || raw == nil {
+		return nil
+	}
+	if typed, ok := raw.([]string); ok {
+		return typed
+	}
+	buf, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal(buf, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func buildInspectorDeepLink(baseURL string, ev model.AlertEvent) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" || (!strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://")) {
+		return ""
+	}
+	targetIP := strings.TrimSpace(ev.Source)
+	if (ev.Type == "BANDWIDTH_UTILIZATION" || ev.Type == "TRAFFIC_SPIKE") && len(ev.TopInternalIPs) > 0 && strings.TrimSpace(ev.TopInternalIPs[0].IP) != "" {
+		targetIP = strings.TrimSpace(ev.TopInternalIPs[0].IP)
+	}
+	if net.ParseIP(targetIP) == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s/#/alerts?ip=%s&range=6h", base, url.QueryEscape(targetIP))
+}
+
 func formatAlertMarkdown(ev model.AlertEvent, isRecovery bool) (string, string) {
+	return formatAlertMarkdownWithLink(ev, isRecovery, "")
+}
+
+func formatAlertMarkdownWithLink(ev model.AlertEvent, isRecovery bool, publicBaseURL string) (string, string) {
 	prefix := "🚨 告警触发"
 	statusLabel := fmt.Sprintf("%s (%s)", ev.Severity, ev.Status)
 	if isRecovery {
@@ -157,8 +220,14 @@ func formatAlertMarkdown(ev model.AlertEvent, isRecovery bool) (string, string) 
 	b.WriteString(fmt.Sprintf("- **详情**: %s\n", ev.Description))
 
 	scanTargets := extractScanTargets(ev)
+	exfilPeers := extractExfilPeers(ev)
+	sampleSrcs := extractSampleSrcIPs(ev)
 	if len(scanTargets) > 0 && !isRecovery {
-		b.WriteString("- **扫描目标地址与被扫端口详情**:\n")
+		secTitle := "扫描目标地址与被扫端口详情"
+		if ev.Type == "HOST_SWEEP_SCAN" {
+			secTitle = "水平扫描目标主机与端口"
+		}
+		b.WriteString(fmt.Sprintf("- **%s**:\n", secTitle))
 		maxT := 5
 		if len(scanTargets) < maxT {
 			maxT = len(scanTargets)
@@ -173,8 +242,24 @@ func formatAlertMarkdown(ev model.AlertEvent, isRecovery bool) (string, string) 
 			if ports == "" {
 				ports = "--"
 			}
-			b.WriteString(fmt.Sprintf("  %d. `%s` — %d 端口 / %d 流 · 样本端口: `%s`\n", i+1, label, t.ScannedPorts, t.FlowCount, ports))
+			if ev.Type == "HOST_SWEEP_SCAN" {
+				b.WriteString(fmt.Sprintf("  %d. `%s` — 端口 `%s`\n", i+1, label, ports))
+			} else {
+				b.WriteString(fmt.Sprintf("  %d. `%s` — %d 端口 / %d 流 · 样本端口: `%s`\n", i+1, label, t.ScannedPorts, t.FlowCount, ports))
+			}
 		}
+	} else if len(exfilPeers) > 0 && !isRecovery {
+		b.WriteString("- **Top 外发公网目的 IP**:\n")
+		maxP := 5
+		if len(exfilPeers) < maxP {
+			maxP = len(exfilPeers)
+		}
+		for i := 0; i < maxP; i++ {
+			p := exfilPeers[i]
+			b.WriteString(fmt.Sprintf("  %d. `%s` — **%s** (%d 流)\n", i+1, p.IP, formatBytesHuman(p.Bytes), p.Flows))
+		}
+	} else if len(sampleSrcs) > 0 && !isRecovery {
+		b.WriteString(fmt.Sprintf("- **成功双向建连的公网源 IP**: `%s`\n", strings.Join(sampleSrcs, "`, `")))
 	} else if len(ev.TopInternalIPs) > 0 && !isRecovery {
 		b.WriteString("- **占用流量最大内网 IP (Top 内网源)**:\n")
 		maxShow := 3
@@ -195,11 +280,18 @@ func formatAlertMarkdown(ev model.AlertEvent, isRecovery bool) (string, string) 
 		}
 	}
 	b.WriteString(fmt.Sprintf("- **最近检测时间**: %s (累计命中 %d 次)\n", ev.LastSeen, ev.HitCount))
+	if link := buildInspectorDeepLink(publicBaseURL, ev); link != "" && !isRecovery {
+		b.WriteString(fmt.Sprintf("- **快速排障链接**: [打开 IP 流量画像](%s)\n", link))
+	}
 	return subject, b.String()
 }
 
-func buildChannelPayload(channel, secret string, ev model.AlertEvent, isRecovery bool, targetURL *string) ([]byte, error) {
-	subject, md := formatAlertMarkdown(ev, isRecovery)
+func buildChannelPayload(channel, secret string, ev model.AlertEvent, isRecovery bool, targetURL *string, publicBaseURL ...string) ([]byte, error) {
+	base := ""
+	if len(publicBaseURL) > 0 {
+		base = publicBaseURL[0]
+	}
+	subject, md := formatAlertMarkdownWithLink(ev, isRecovery, base)
 
 	switch channel {
 	case "wecom":
@@ -318,6 +410,10 @@ func parseEmailRecipients(raw string) ([]string, error) {
 }
 
 func formatAlertHTML(ev model.AlertEvent, isRecovery bool) (string, string) {
+	return formatAlertHTMLWithLink(ev, isRecovery, "")
+}
+
+func formatAlertHTMLWithLink(ev model.AlertEvent, isRecovery bool, publicBaseURL string) (string, string) {
 	prefix := "[告警触发]"
 	headerBg := "#dc2626"
 	statusLabel := fmt.Sprintf("%s (%s)", ev.Severity, ev.Status)
@@ -364,10 +460,16 @@ func formatAlertHTML(ev model.AlertEvent, isRecovery bool) (string, string) {
 	b.WriteString(`</table>`)
 
 	scanTargets := extractScanTargets(ev)
+	exfilPeers := extractExfilPeers(ev)
+	sampleSrcs := extractSampleSrcIPs(ev)
 	if len(scanTargets) > 0 && !isRecovery {
-		b.WriteString(`<div style="font-weight:bold;margin:12px 0 6px;color:#0f172a;">扫描目标地址与被扫端口详情</div>`)
+		secTitle := "扫描目标地址与被扫端口详情"
+		if ev.Type == "HOST_SWEEP_SCAN" {
+			secTitle = "水平扫描目标主机与端口"
+		}
+		b.WriteString(fmt.Sprintf(`<div style="font-weight:bold;margin:12px 0 6px;color:#0f172a;">%s</div>`, html.EscapeString(secTitle)))
 		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e2e8f0;">`)
-		b.WriteString(`<tr style="background:#f1f5f9;"><th style="text-align:left;padding:6px;border-bottom:1px solid #e2e8f0;">目标 IP / 主机</th><th style="text-align:right;padding:6px;border-bottom:1px solid #e2e8f0;">端口数</th><th style="text-align:right;padding:6px;border-bottom:1px solid #e2e8f0;">流数</th><th style="text-align:left;padding:6px;border-bottom:1px solid #e2e8f0;">被扫端口样本</th></tr>`)
+		b.WriteString(`<tr style="background:#f1f5f9;"><th style="text-align:left;padding:6px;border-bottom:1px solid #e2e8f0;">目标 IP / 主机</th><th style="text-align:right;padding:6px;border-bottom:1px solid #e2e8f0;">端口数</th><th style="text-align:right;padding:6px;border-bottom:1px solid #e2e8f0;">流数</th><th style="text-align:left;padding:6px;border-bottom:1px solid #e2e8f0;">端口样本</th></tr>`)
 		maxT := 5
 		if len(scanTargets) < maxT {
 			maxT = len(scanTargets)
@@ -386,6 +488,22 @@ func formatAlertHTML(ev model.AlertEvent, isRecovery bool) (string, string) {
 				html.EscapeString(label), t.ScannedPorts, t.FlowCount, html.EscapeString(ports)))
 		}
 		b.WriteString(`</table>`)
+	} else if len(exfilPeers) > 0 && !isRecovery {
+		b.WriteString(`<div style="font-weight:bold;margin:12px 0 6px;color:#0f172a;">Top 外发公网目的 IP</div>`)
+		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e2e8f0;">`)
+		b.WriteString(`<tr style="background:#f1f5f9;"><th style="text-align:left;padding:6px;border-bottom:1px solid #e2e8f0;">目的公网 IP</th><th style="text-align:right;padding:6px;border-bottom:1px solid #e2e8f0;">上传量</th><th style="text-align:right;padding:6px;border-bottom:1px solid #e2e8f0;">流数</th></tr>`)
+		maxP := 5
+		if len(exfilPeers) < maxP {
+			maxP = len(exfilPeers)
+		}
+		for i := 0; i < maxP; i++ {
+			p := exfilPeers[i]
+			b.WriteString(fmt.Sprintf(`<tr><td style="padding:6px;border-bottom:1px solid #e2e8f0;font-family:Consolas,monospace;">%s</td><td style="padding:6px;border-bottom:1px solid #e2e8f0;text-align:right;">%s</td><td style="padding:6px;border-bottom:1px solid #e2e8f0;text-align:right;">%d</td></tr>`,
+				html.EscapeString(p.IP), html.EscapeString(formatBytesHuman(p.Bytes)), p.Flows))
+		}
+		b.WriteString(`</table>`)
+	} else if len(sampleSrcs) > 0 && !isRecovery {
+		b.WriteString(fmt.Sprintf(`<div style="margin:12px 0 6px;font-size:13px;"><strong>成功双向建连的公网源 IP：</strong><span style="font-family:Consolas,monospace;">%s</span></div>`, html.EscapeString(strings.Join(sampleSrcs, ", "))))
 	} else if len(ev.TopInternalIPs) > 0 && !isRecovery {
 		b.WriteString(`<div style="font-weight:bold;margin:12px 0 6px;color:#0f172a;">占用流量最大内网 IP (Top 内网源)</div>`)
 		b.WriteString(`<table style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e2e8f0;">`)
@@ -406,6 +524,10 @@ func formatAlertHTML(ev model.AlertEvent, isRecovery bool) (string, string) {
 		b.WriteString(`</table>`)
 	}
 
+	if link := buildInspectorDeepLink(publicBaseURL, ev); link != "" && !isRecovery {
+		esc := html.EscapeString(link)
+		b.WriteString(fmt.Sprintf(`<div style="margin-top:12px;"><a href="%s" style="display:inline-block;background:#0284c7;color:#ffffff;text-decoration:none;padding:7px 14px;border-radius:6px;font-size:13px;font-weight:bold;">直达 IP 流量画像排查</a></div>`, esc))
+	}
 	b.WriteString(`<div style="margin-top:14px;font-size:12px;color:#64748b;">此邮件由 NetFlow Pro 流量智能分析平台自动发送，请勿直接回复。</div>`)
 	b.WriteString(`</div></div></body></html>`)
 	return subject, b.String()
@@ -507,7 +629,7 @@ func SendEmailNotification(ctx context.Context, cfg model.NotifySettings, ev mod
 	}
 	fromAddr = parsedFrom.Address
 
-	subject, htmlBody := formatAlertHTML(ev, isRecovery)
+	subject, htmlBody := formatAlertHTMLWithLink(ev, isRecovery, cfg.PublicBaseURL)
 	encodedSubject := mime.QEncoding.Encode("utf-8", subject)
 	var msg strings.Builder
 	msg.WriteString(fmt.Sprintf("From: NetFlow Pro <%s>\r\n", fromAddr))

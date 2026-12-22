@@ -583,6 +583,7 @@ func (r *ClickHouseRepo) GetNotifySettings(ctx context.Context) (model.NotifySet
 		WebhookURL:      cfgs["notify_webhook_url"],
 		WebhookSecret:   cfgs["notify_webhook_secret"],
 		NotifyOnResolve: cfgs["notify_on_resolve"] != "false",
+		PublicBaseURL:   strings.TrimRight(strings.TrimSpace(cfgs["public_base_url"]), "/"),
 		EmailEnabled:    cfgs["notify_email_enabled"] == "true",
 		SMTPHost:        cfgs["notify_smtp_host"],
 		SMTPPort:        smtpPort,

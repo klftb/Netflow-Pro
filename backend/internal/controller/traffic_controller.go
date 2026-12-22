@@ -49,6 +49,7 @@ func (c *TrafficController) RegisterRoutes(r *gin.Engine) {
 		v1.POST("/alerts/:id/status", adminOnly, c.UpdateAlertStatus)
 		v1.GET("/alerts/rules", c.GetAlertRules)
 		v1.POST("/alerts/rules", adminOnly, c.SaveAlertRule)
+		v1.POST("/alerts/rules/:id/ignore", adminOnly, c.AppendAlertRuleIgnore)
 		v1.DELETE("/alerts/rules/:id", adminOnly, c.DeleteAlertRule)
 		v1.POST("/alerts/evaluate", adminOnly, c.TriggerAlertEvaluation)
 
@@ -225,6 +226,76 @@ func (c *TrafficController) SaveAlertRule(ctx *gin.Context) {
 	_ = c.alertEngine.ReloadRules(ctx.Request.Context())
 	recordAudit(c.repo, ctx, "ALERT_RULE_SAVE", rule.ID, rule.Name+" ("+rule.RuleType+")", "SUCCESS")
 	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: "告警规则已保存并即时生效"})
+}
+
+func appendIgnoreCIDR(existing, add string) (string, bool) {
+	parts := strings.Split(existing, ",")
+	out := make([]string, 0, len(parts)+1)
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" || seen[strings.ToLower(t)] {
+			continue
+		}
+		seen[strings.ToLower(t)] = true
+		out = append(out, t)
+	}
+	if seen[strings.ToLower(add)] {
+		return strings.Join(out, ","), false
+	}
+	out = append(out, add)
+	return strings.Join(out, ","), true
+}
+
+func (c *TrafficController) AppendAlertRuleIgnore(ctx *gin.Context) {
+	if c.repo == nil || c.alertEngine == nil {
+		ctx.JSON(http.StatusServiceUnavailable, model.ResponseEnvelope{Code: 5003, Message: "Service not initialized"})
+		return
+	}
+	ruleID := strings.TrimSpace(ctx.Param("id"))
+	var req struct {
+		IP string `json:"ip"`
+	}
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4001, Message: "请求格式错误: " + err.Error()})
+		return
+	}
+	cleanIP, _, err := repository.ValidateIPOrCIDR(req.IP, true)
+	if err != nil || cleanIP == "" {
+		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4002, Message: "无效的 IP 或 CIDR 地址"})
+		return
+	}
+	rules, err := c.repo.GetAlertRules(ctx.Request.Context())
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: err.Error()})
+		return
+	}
+	var target *model.AlertRule
+	for i := range rules {
+		if rules[i].ID == ruleID {
+			target = &rules[i]
+			break
+		}
+	}
+	if target == nil {
+		ctx.JSON(http.StatusNotFound, model.ResponseEnvelope{Code: 4040, Message: "未找到指定告警规则: " + ruleID})
+		return
+	}
+	updated, added := appendIgnoreCIDR(target.IgnoreCIDRs, cleanIP)
+	target.IgnoreCIDRs = updated
+	if added {
+		if err := c.repo.SaveAlertRule(ctx.Request.Context(), *target); err != nil {
+			ctx.JSON(http.StatusInternalServerError, model.ResponseEnvelope{Code: 5002, Message: err.Error()})
+			return
+		}
+		_ = c.alertEngine.ReloadRules(ctx.Request.Context())
+		recordAudit(c.repo, ctx, "ALERT_RULE_WHITELIST", ruleID, fmt.Sprintf("Added %s to ignore_cidrs", cleanIP), "SUCCESS")
+	}
+	msg := fmt.Sprintf("已将 %s 加入规则「%s」白名单并即时生效", cleanIP, target.Name)
+	if !added {
+		msg = fmt.Sprintf("%s 已在规则「%s」白名单中", cleanIP, target.Name)
+	}
+	ctx.JSON(http.StatusOK, model.ResponseEnvelope{Code: 0, Message: msg, Data: target})
 }
 
 func (c *TrafficController) DeleteAlertRule(ctx *gin.Context) {

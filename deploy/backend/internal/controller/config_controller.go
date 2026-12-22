@@ -478,6 +478,11 @@ func (c *ConfigController) SaveNotifySettings(ctx *gin.Context) {
 	req.SMTPFrom = strings.TrimSpace(req.SMTPFrom)
 	req.EmailTo = strings.TrimSpace(req.EmailTo)
 	req.SMTPPassword = resolveSecretForSave(req.SMTPPassword, existingSMTPPass)
+	req.PublicBaseURL = strings.TrimRight(strings.TrimSpace(req.PublicBaseURL), "/")
+	if req.PublicBaseURL != "" && !strings.HasPrefix(req.PublicBaseURL, "http://") && !strings.HasPrefix(req.PublicBaseURL, "https://") {
+		ctx.JSON(http.StatusBadRequest, model.ResponseEnvelope{Code: 4002, Message: "站点访问地址需以 http:// 或 https:// 开头"})
+		return
+	}
 
 	if c.repo != nil {
 		err := c.repo.SaveSystemConfigs(ctx.Request.Context(), map[string]string{
@@ -486,6 +491,7 @@ func (c *ConfigController) SaveNotifySettings(ctx *gin.Context) {
 			"notify_webhook_url":    req.WebhookURL,
 			"notify_webhook_secret": req.WebhookSecret,
 			"notify_on_resolve":     strconv.FormatBool(req.NotifyOnResolve),
+			"public_base_url":       req.PublicBaseURL,
 			"notify_email_enabled":  strconv.FormatBool(req.EmailEnabled),
 			"notify_smtp_host":      req.SMTPHost,
 			"notify_smtp_port":      strconv.Itoa(req.SMTPPort),
