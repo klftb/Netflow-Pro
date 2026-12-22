@@ -54,11 +54,11 @@
         <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
           <div class="btn-group btn-group-sm">
             <button v-for="st in ['OPEN', 'ACKED', 'RESOLVED', 'ALL']" :key="st" class="btn"
-                    :class="statusFilter === st ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="statusFilter = st; fetchAlertSummary()">
+                    :class="statusFilter === st ? 'btn-primary fw-semibold' : 'btn-outline-secondary'" @click="statusFilter = st; fetchAlertSummary()">
               {{ st }}
             </button>
           </div>
-          <button v-if="store.isAdmin.value" class="btn btn-sm btn-warning fw-bold text-dark" :disabled="evaluating" @click="triggerEvaluate">
+          <button v-if="store.isAdmin.value" class="btn btn-sm btn-outline-secondary fw-semibold" :disabled="evaluating" @click="triggerEvaluate">
             <i class="fas fa-bolt me-1" :class="{ 'fa-spin': evaluating }"></i>立即执行一轮巡检评估
           </button>
         </div>
@@ -292,7 +292,7 @@
             <label class="form-label small fw-bold text-muted-custom mb-1">速率单位</label>
             <div class="btn-group btn-group-sm w-100">
               <button v-for="u in ['Mbps', 'MB/s', 'Gbps']" :key="u" type="button" class="btn"
-                      :class="ipUnit === u ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="ipUnit = u; renderIpChart()">
+                      :class="ipUnit === u ? 'btn-primary fw-semibold' : 'btn-outline-secondary'" @click="ipUnit = u; renderIpChart()">
                 {{ u }}
               </button>
             </div>
@@ -1022,8 +1022,8 @@ function renderIpChart() {
         splitLine: { lineStyle: { color: splitColor, type: 'dashed' } }
       },
       series: [
-        { name: '下行入向 (Rx)', type: 'line', smooth: true, showSymbol: false, data: pts.map((p) => conv(p.rx_bps)), lineStyle: { color: '#10b981' }, areaStyle: { color: 'rgba(16,185,129,0.14)' } },
-        { name: '上行出向 (Tx)', type: 'line', smooth: true, showSymbol: false, data: pts.map((p) => conv(p.tx_bps)), lineStyle: { color: '#f59e0b' }, areaStyle: { color: 'rgba(245,158,11,0.14)' } }
+        { name: '下行入向 (Rx)', type: 'line', smooth: true, showSymbol: false, data: pts.map((p) => conv(p.rx_bps)), lineStyle: { width: 2, color: ct.rx }, itemStyle: { color: ct.rx }, areaStyle: { color: ct.rxArea } },
+        { name: '上行出向 (Tx)', type: 'line', smooth: true, showSymbol: false, data: pts.map((p) => conv(p.tx_bps)), lineStyle: { width: 2, color: ct.tx }, itemStyle: { color: ct.tx }, areaStyle: { color: ct.txArea } }
       ]
     },
     true

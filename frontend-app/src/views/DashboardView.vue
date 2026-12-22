@@ -18,9 +18,9 @@
 
         <div class="input-group input-group-sm" style="width: auto;">
           <input v-model="customStart" type="datetime-local" class="form-control" title="自定义开始时间" />
-          <span class="input-group-text" style="background: var(--input-bg); border-color: var(--input-border); color: var(--text-muted);">至</span>
+          <span class="input-group-text" style="background: var(--bg-elevated); border-color: var(--input-border); color: var(--text-muted);">至</span>
           <input v-model="customEnd" type="datetime-local" class="form-control" title="自定义结束时间" />
-          <button class="btn btn-outline-info" type="button" @click="applyCustom">应用</button>
+          <button class="btn btn-outline-secondary" type="button" @click="applyCustom">应用</button>
         </div>
       </div>
 
@@ -33,32 +33,32 @@
         </select>
 
         <div class="btn-group btn-group-sm" title="基线同比叠加">
-          <button type="button" class="btn" :class="store.state.trendCompare === '' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setCompare('')">
+          <button type="button" class="btn" :class="store.state.trendCompare === '' ? 'btn-primary fw-semibold' : 'btn-outline-secondary'" @click="setCompare('')">
             无基线
           </button>
-          <button type="button" class="btn" :class="store.state.trendCompare === 'yesterday' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setCompare('yesterday')">
+          <button type="button" class="btn" :class="store.state.trendCompare === 'yesterday' ? 'btn-primary fw-semibold' : 'btn-outline-secondary'" @click="setCompare('yesterday')">
             昨日同期
           </button>
-          <button type="button" class="btn" :class="store.state.trendCompare === 'last_week' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setCompare('last_week')">
+          <button type="button" class="btn" :class="store.state.trendCompare === 'last_week' ? 'btn-primary fw-semibold' : 'btn-outline-secondary'" @click="setCompare('last_week')">
             上周同期
           </button>
         </div>
       </div>
     </div>
 
-    <!-- KPI Row -->
+    <!-- KPI Row (restrained enterprise typography: single neutral hierarchy) -->
     <div class="row g-3">
       <div class="col-6 col-xl-3">
         <div class="glass-card h-100">
-          <div class="kpi-label mb-1"><i class="fas fa-tachometer-alt text-info me-1"></i>实时 / 最新聚合速率</div>
+          <div class="kpi-label mb-1"><i class="fas fa-tachometer-alt text-muted-custom me-1"></i>实时 / 最新聚合速率</div>
           <div class="kpi-value text-info-val">{{ formatBps(latestTotalBps) }}</div>
           <div class="small text-muted-custom mt-1">平均速率: {{ formatBps(trendMeta.avg_bps) }}</div>
         </div>
       </div>
       <div class="col-6 col-xl-3">
         <div class="glass-card h-100">
-          <div class="kpi-label mb-1"><i class="fas fa-database text-success me-1"></i>查询周期总流量</div>
-          <div class="kpi-value text-rx-val">{{ formatBytes(trendMeta.total_bytes) }}</div>
+          <div class="kpi-label mb-1"><i class="fas fa-database text-muted-custom me-1"></i>查询周期总流量</div>
+          <div class="kpi-value">{{ formatBytes(trendMeta.total_bytes) }}</div>
           <div class="small text-muted-custom mt-1">
             数据源: <span class="badge bg-secondary-subtle text-secondary font-monospace">{{ trendMeta.data_source || 'flows_raw' }}</span>
           </div>
@@ -66,15 +66,15 @@
       </div>
       <div class="col-6 col-xl-3">
         <div class="glass-card h-100">
-          <div class="kpi-label mb-1"><i class="fas fa-bolt text-warning me-1"></i>95th 计费峰值速率</div>
-          <div class="kpi-value text-tx-val">{{ formatBps(trendMeta.p95_bps) }}</div>
+          <div class="kpi-label mb-1"><i class="fas fa-bolt text-muted-custom me-1"></i>95th 计费峰值速率</div>
+          <div class="kpi-value">{{ formatBps(trendMeta.p95_bps) }}</div>
           <div class="small text-muted-custom mt-1">最高瞬时峰值: {{ formatBps(trendMeta.max_bps) }}</div>
         </div>
       </div>
       <div class="col-6 col-xl-3">
         <div class="glass-card h-100">
-          <div class="kpi-label mb-1"><i class="fas fa-project-diagram text-primary me-1"></i>采样校准流记录数</div>
-          <div class="kpi-value" style="color: var(--text-main);">{{ (trendMeta.total_flows || 0).toLocaleString() }}</div>
+          <div class="kpi-label mb-1"><i class="fas fa-project-diagram text-muted-custom me-1"></i>采样校准流记录数</div>
+          <div class="kpi-value">{{ (trendMeta.total_flows || 0).toLocaleString() }}</div>
           <div class="small text-muted-custom mt-1">查询耗时: {{ (trendMeta.query_time_ms || 0).toFixed(1) }} ms</div>
         </div>
       </div>
@@ -84,8 +84,8 @@
     <div class="glass-card">
       <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
         <div class="d-flex align-items-center flex-wrap gap-2">
-          <h6 class="mb-0 fw-bold">
-            <i class="fas fa-chart-area text-info me-2"></i>双向网络吞吐趋势与基线对比
+          <h6 class="mb-0 fw-semibold">
+            <i class="fas fa-chart-area text-muted-custom me-2"></i>双向网络吞吐趋势与基线对比
           </h6>
           <span v-if="trendMeta.compare_label" class="badge bg-info-subtle text-info">叠加: {{ trendMeta.compare_label }}</span>
           <span v-if="brushRangeLabel" class="badge bg-primary-subtle text-primary font-monospace">
@@ -110,7 +110,7 @@
       <div class="col-lg-6">
         <div class="glass-card h-100">
           <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
-            <h6 class="mb-0 fw-bold"><i class="fas fa-fire text-danger me-2"></i>TopN 流量热点排名</h6>
+            <h6 class="mb-0 fw-semibold"><i class="fas fa-list-ol text-muted-custom me-2"></i>TopN 流量热点排名</h6>
             <div class="d-flex align-items-center gap-2 flex-wrap">
               <div class="btn-group btn-group-xs">
                 <button
@@ -124,7 +124,7 @@
                   {{ d.label }}
                 </button>
               </div>
-              <button class="btn btn-xs btn-outline-info" type="button" @click="toggleTopLimit">
+              <button class="btn btn-xs btn-outline-secondary" type="button" @click="toggleTopLimit">
                 Top {{ topLimit }}
               </button>
             </div>
@@ -134,9 +134,9 @@
           <div v-if="topDim === 'ip'" class="mb-2 d-flex align-items-center gap-2">
             <span class="small text-muted-custom">IP 统计维度:</span>
             <div class="btn-group btn-group-xs">
-              <button type="button" class="btn" :class="topIpMode === 'src' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setTopIpMode('src')">Top 源 IP</button>
-              <button type="button" class="btn" :class="topIpMode === 'dst' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setTopIpMode('dst')">Top 目的 IP</button>
-              <button type="button" class="btn" :class="topIpMode === 'pair' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'" @click="setTopIpMode('pair')">Top 会话对 (Src↔Dst)</button>
+              <button type="button" class="btn" :class="topIpMode === 'src' ? 'btn-primary fw-semibold' : 'btn-outline-secondary'" @click="setTopIpMode('src')">Top 源 IP</button>
+              <button type="button" class="btn" :class="topIpMode === 'dst' ? 'btn-primary fw-semibold' : 'btn-outline-secondary'" @click="setTopIpMode('dst')">Top 目的 IP</button>
+              <button type="button" class="btn" :class="topIpMode === 'pair' ? 'btn-primary fw-semibold' : 'btn-outline-secondary'" @click="setTopIpMode('pair')">Top 会话对 (Src↔Dst)</button>
             </div>
           </div>
 
@@ -186,7 +186,7 @@
       <div class="col-lg-6">
         <div class="glass-card h-100">
           <div class="d-flex justify-content-between align-items-center mb-2">
-            <h6 class="mb-0 fw-bold"><i class="fas fa-random text-success me-2"></i>流量交互路径拓扑 (Sankey Top Flow Paths)</h6>
+            <h6 class="mb-0 fw-semibold"><i class="fas fa-random text-muted-custom me-2"></i>流量交互路径拓扑 (Sankey Top Flow Paths)</h6>
             <span class="small text-muted-custom font-monospace">{{ sankeyQueryMs.toFixed(1) }} ms</span>
           </div>
           <div ref="sankeyChartEl" style="width: 100%; height: 380px;"></div>
@@ -524,9 +524,9 @@ function renderTrendChart() {
       smooth: true,
       showSymbol: false,
       data: tx,
-      lineStyle: { width: 2, color: '#f59e0b' },
-      itemStyle: { color: '#f59e0b' },
-      areaStyle: { color: 'rgba(245, 158, 11, 0.14)' }
+      lineStyle: { width: 2, color: ct.tx },
+      itemStyle: { color: ct.tx },
+      areaStyle: { color: ct.txArea }
     },
     {
       name: '入向 (Rx / Inbound)',
@@ -534,15 +534,15 @@ function renderTrendChart() {
       smooth: true,
       showSymbol: false,
       data: rx,
-      lineStyle: { width: 2, color: '#10b981' },
-      itemStyle: { color: '#10b981' },
-      areaStyle: { color: 'rgba(16, 185, 129, 0.14)' },
+      lineStyle: { width: 2, color: ct.rx },
+      itemStyle: { color: ct.rx },
+      areaStyle: { color: ct.rxArea },
       markLine: trendMeta.value.p95_bps > 0
         ? {
             silent: true,
             symbol: 'none',
-            label: { formatter: () => `95th: ${formatBps(trendMeta.value.p95_bps)}`, color: '#38bdf8' },
-            lineStyle: { type: 'dashed', color: '#38bdf8', width: 1.5 },
+            label: { formatter: () => `95th: ${formatBps(trendMeta.value.p95_bps)}`, color: ct.p95 },
+            lineStyle: { type: 'dashed', color: ct.p95, width: 1.5 },
             data: [{ yAxis: trendMeta.value.p95_bps }]
           }
         : undefined
@@ -558,8 +558,8 @@ function renderTrendChart() {
       smooth: true,
       showSymbol: false,
       data: pts.map((p) => p.compare_total_bps || 0),
-      lineStyle: { width: 1.8, type: 'dashed', color: '#38bdf8' },
-      itemStyle: { color: '#38bdf8' }
+      lineStyle: { width: 1.6, type: 'dashed', color: ct.baseline },
+      itemStyle: { color: ct.baseline }
     });
   }
 
@@ -580,8 +580,8 @@ function renderTrendChart() {
         outOfBrush: { colorAlpha: 0.45 },
         brushStyle: {
           borderWidth: 1,
-          color: 'rgba(56, 189, 248, 0.16)',
-          borderColor: '#38bdf8'
+          color: ct.brushBg,
+          borderColor: ct.brushBorder
         }
       },
       legend: { data: legendData, textStyle: { color: axisColor }, top: 0 },
@@ -630,6 +630,7 @@ function renderSankeyChart(nodes, links) {
   sankeyChart.setOption(
     {
       backgroundColor: 'transparent',
+      color: ct.sankeyPalette,
       tooltip: {
         trigger: 'item',
         triggerOn: 'mousemove',
@@ -651,7 +652,7 @@ function renderSankeyChart(nodes, links) {
           data: nodes,
           links: links,
           label: { color: ct.labelColor, fontSize: 11 },
-          lineStyle: { color: 'gradient', curveness: 0.45, opacity: 0.45 }
+          lineStyle: { color: 'gradient', curveness: 0.45, opacity: 0.38 }
         }
       ]
     },

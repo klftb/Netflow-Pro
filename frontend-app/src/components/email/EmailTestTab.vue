@@ -47,7 +47,7 @@
         </div>
       </div>
       <div class="col-md-3 d-flex align-items-end justify-content-end">
-        <button class="btn btn-sm btn-warning fw-bold text-dark w-100" :disabled="sending || !store.isAdmin.value" @click="send">
+        <button class="btn btn-sm btn-primary fw-semibold w-100" :disabled="sending || !store.isAdmin.value" @click="send">
           <span v-if="sending" class="spinner-border spinner-border-sm me-1"></span>
           <i v-else class="fas fa-paper-plane me-1"></i>立即测试发送
         </button>

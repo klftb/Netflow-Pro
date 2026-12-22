@@ -373,8 +373,8 @@ function renderChart(points) {
         splitLine: { lineStyle: { color: splitColor, type: 'dashed' } }
       },
       series: [
-        { name: '出向 (Tx)', type: 'line', smooth: true, showSymbol: false, data: points.map((p) => p.tx_bps || 0), lineStyle: { color: '#f59e0b' }, itemStyle: { color: '#f59e0b' } },
-        { name: '入向 (Rx)', type: 'line', smooth: true, showSymbol: false, data: points.map((p) => p.rx_bps || 0), lineStyle: { color: '#10b981' }, itemStyle: { color: '#10b981' } }
+        { name: '出向 (Tx)', type: 'line', smooth: true, showSymbol: false, data: points.map((p) => p.tx_bps || 0), lineStyle: { width: 2, color: ct.tx }, itemStyle: { color: ct.tx }, areaStyle: { color: ct.txArea } },
+        { name: '入向 (Rx)', type: 'line', smooth: true, showSymbol: false, data: points.map((p) => p.rx_bps || 0), lineStyle: { width: 2, color: ct.rx }, itemStyle: { color: ct.rx }, areaStyle: { color: ct.rxArea } }
       ]
     },
     true

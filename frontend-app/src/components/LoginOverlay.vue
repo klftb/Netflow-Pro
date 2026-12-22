@@ -40,7 +40,7 @@
           <i class="fas fa-exclamation-circle me-1"></i>{{ errorMsg }}
         </div>
 
-        <button id="btnLoginSubmit" type="submit" class="btn btn-info w-100 fw-bold text-dark py-2" :disabled="loading">
+        <button id="btnLoginSubmit" type="submit" class="btn btn-primary w-100 fw-semibold py-2" :disabled="loading">
           <span v-if="loading" class="spinner-border spinner-border-sm me-2"></span>
           <i v-else class="fas fa-sign-in-alt me-2"></i>
           {{ loading ? '正在验证身份...' : '安全登录系统' }}
@@ -48,7 +48,7 @@
       </form>
 
       <div class="mt-3 pt-3 border-top text-center small text-muted-custom" :style="{ borderColor: 'var(--border-color)' }">
-        <i class="fas fa-shield-alt text-success me-1"></i>支持本地 RBAC 账号与企业 AD/LDAP 域控统一认证
+        <i class="fas fa-shield-alt text-muted-custom me-1"></i>支持本地 RBAC 账号与企业 AD/LDAP 域控统一认证
       </div>
     </div>
   </div>

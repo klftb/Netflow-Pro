@@ -338,18 +338,18 @@ function renderChart() {
           name: '95 计费峰值 (Mbps)',
           type: 'bar',
           data: rows.map((r) => Number(r.p95_mbps.toFixed(2))),
-          itemStyle: { color: '#f59e0b' },
+          itemStyle: { color: ct.rx, borderRadius: [3, 3, 0, 0] },
           markLine: req.value.bandwidth_cap_mbps > 0
             ? {
                 silent: true,
-                label: { formatter: `配额上限: ${req.value.bandwidth_cap_mbps} Mbps`, color: '#f43f5e' },
-                lineStyle: { color: '#f43f5e', type: 'dashed' },
+                label: { formatter: `配额上限: ${req.value.bandwidth_cap_mbps} Mbps`, color: ct.cap },
+                lineStyle: { color: ct.cap, type: 'dashed' },
                 data: [{ yAxis: req.value.bandwidth_cap_mbps }]
               }
             : undefined
         },
-        { name: '平均速率 (Mbps)', type: 'bar', data: rows.map((r) => Number(r.avg_mbps.toFixed(2))), itemStyle: { color: '#10b981' } },
-        { name: '瞬时最高峰值 (Mbps)', type: 'line', smooth: true, data: rows.map((r) => Number(r.peak_mbps.toFixed(2))), lineStyle: { color: '#38bdf8' }, itemStyle: { color: '#38bdf8' } }
+        { name: '平均速率 (Mbps)', type: 'bar', data: rows.map((r) => Number(r.avg_mbps.toFixed(2))), itemStyle: { color: ct.tx, borderRadius: [3, 3, 0, 0] } },
+        { name: '瞬时最高峰值 (Mbps)', type: 'line', smooth: true, data: rows.map((r) => Number(r.peak_mbps.toFixed(2))), lineStyle: { width: 2, color: ct.baseline }, itemStyle: { color: ct.baseline } }
       ]
     },
     true

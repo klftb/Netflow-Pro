@@ -99,23 +99,45 @@ export function formatBytes(bytes) {
 export function getChartTheme(isDark) {
   if (isDark) {
     return {
-      axisColor: '#a6b4c8',
-      splitColor: '#33445e',
-      labelColor: '#e6edf6',
-      emptyColor: '#94a3b8',
-      tooltipBg: 'rgba(22, 33, 52, 0.96)',
-      tooltipBorder: '#64748b',
-      tooltipText: '#f1f5f9'
+      axisColor: '#9aa8bc',
+      splitColor: '#2c3645',
+      labelColor: '#e6ebf2',
+      emptyColor: '#8fa0b6',
+      tooltipBg: '#1d2530',
+      tooltipBorder: '#4e5d73',
+      tooltipText: '#e6ebf2',
+      rx: '#5b89c4',
+      rxArea: 'rgba(91, 137, 196, 0.14)',
+      tx: '#4fa383',
+      txArea: 'rgba(79, 163, 131, 0.12)',
+      p95: '#94a3b8',
+      baseline: '#8b9bb0',
+      peak: '#7ca3d4',
+      cap: '#d9736e',
+      brushBg: 'rgba(91, 137, 196, 0.16)',
+      brushBorder: '#5b89c4',
+      sankeyPalette: ['#5b89c4', '#4fa383', '#7a8ea8', '#cc9248', '#687996', '#5c9aa3', '#9aa6b5', '#b57b76']
     };
   }
   return {
-    axisColor: '#475569',
-    splitColor: '#d4dce7',
-    labelColor: '#182235',
-    emptyColor: '#64748b',
-    tooltipBg: 'rgba(249, 251, 253, 0.98)',
-    tooltipBorder: '#b8c5d6',
-    tooltipText: '#182235'
+    axisColor: '#4b5563',
+    splitColor: '#d9e0e8',
+    labelColor: '#1f2937',
+    emptyColor: '#6b7688',
+    tooltipBg: '#fcfcfd',
+    tooltipBorder: '#b0bac9',
+    tooltipText: '#1f2937',
+    rx: '#1f4f82',
+    rxArea: 'rgba(31, 79, 130, 0.11)',
+    tx: '#2d7a64',
+    txArea: 'rgba(45, 122, 100, 0.09)',
+    p95: '#64748b',
+    baseline: '#6b7688',
+    peak: '#1f4f82',
+    cap: '#a6302b',
+    brushBg: 'rgba(31, 79, 130, 0.12)',
+    brushBorder: '#1f4f82',
+    sankeyPalette: ['#1f4f82', '#2d7a64', '#4d647f', '#9c6b30', '#5e6f8c', '#3c7a82', '#7a8796', '#9a5a55']
   };
 }
 

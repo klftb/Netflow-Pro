@@ -65,9 +65,9 @@
     </ul>
 
     <div class="pt-3 border-top d-flex flex-column gap-2" :style="{ borderColor: 'var(--border-color)' }">
-      <button class="sidebar-btn" @click="store.toggleTheme" title="切换暗色/亮色主题">
-        <i :class="store.state.isDark ? 'fas fa-sun text-warning' : 'fas fa-moon text-primary'"></i>
-        <span class="sidebar-text" v-if="!store.state.sidebarCollapsed">{{ store.state.isDark ? '切换亮色主题' : '切换深色主题' }}</span>
+      <button class="sidebar-btn" @click="store.toggleTheme" title="切换白天/夜间模式">
+        <i :class="store.state.isDark ? 'fas fa-sun' : 'fas fa-moon'"></i>
+        <span class="sidebar-text" v-if="!store.state.sidebarCollapsed">{{ store.state.isDark ? '切换白天模式' : '切换夜间模式' }}</span>
       </button>
       <button class="sidebar-btn" @click="store.toggleSidebar" title="折叠/展开导航栏">
         <i :class="store.state.sidebarCollapsed ? 'fas fa-angles-right' : 'fas fa-angles-left'"></i>

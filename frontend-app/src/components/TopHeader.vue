@@ -21,30 +21,50 @@
           placeholder="输入 IP 一键追踪详情..."
           @keyup.enter="store.jumpToIpInspector(store.state.quickHeaderIp)"
         />
-        <button class="btn btn-outline-info" type="button" title="前往 IP 排查画像" @click="store.jumpToIpInspector(store.state.quickHeaderIp)">
+        <button class="btn btn-outline-secondary" type="button" title="前往 IP 排查画像" @click="store.jumpToIpInspector(store.state.quickHeaderIp)">
           追查
         </button>
       </div>
 
+      <!-- One-click Day/Night Theme Toggle -->
+      <button
+        class="btn btn-outline-secondary btn-sm theme-toggle-btn d-inline-flex align-items-center gap-1"
+        type="button"
+        :title="store.state.isDark ? '切换为白天浅色模式' : '切换为夜间深色模式'"
+        :aria-label="store.state.isDark ? '切换白天模式' : '切换夜间模式'"
+        @click="store.toggleTheme"
+      >
+        <i :class="store.state.isDark ? 'fas fa-sun' : 'fas fa-moon'"></i>
+        <span>{{ store.state.isDark ? '白天' : '夜间' }}</span>
+      </button>
+
       <!-- Auto Refresh Duty Toggle (Phase 2.4) -->
-      <div class="input-group input-group-sm" style="width: auto;" title="值守自动轮询刷新间隔">
-        <span class="input-group-text">
-          <i class="fas fa-clock" :class="{ 'text-success': store.state.autoRefreshSec > 0 }"></i>
-        </span>
-        <select
-          class="form-select form-select-sm"
-          :value="store.state.autoRefreshSec"
-          @change="store.setAutoRefresh($event.target.value)"
-          style="width: 100px;"
+      <div class="dropdown" title="值守自动轮询刷新间隔">
+        <button
+          class="btn btn-sm btn-outline-secondary dropdown-toggle d-inline-flex align-items-center gap-1 text-nowrap"
+          type="button"
+          data-bs-toggle="dropdown"
+          aria-expanded="false"
         >
-          <option value="0">自动: 关闭</option>
-          <option value="15">每 15s</option>
-          <option value="30">每 30s</option>
-          <option value="60">每 1m</option>
-        </select>
+          <i class="fas fa-clock" :class="store.state.autoRefreshSec > 0 ? 'text-success' : 'text-muted-custom'"></i>
+          <span>{{ autoRefreshLabel }}</span>
+        </button>
+        <ul class="dropdown-menu dropdown-menu-end" style="min-width: 128px; font-size: 0.84rem;">
+          <li v-for="opt in AUTO_REFRESH_OPTIONS" :key="opt.value">
+            <button
+              type="button"
+              class="dropdown-item d-flex align-items-center justify-content-between py-1"
+              :class="{ active: Number(store.state.autoRefreshSec) === opt.value }"
+              @click="store.setAutoRefresh(opt.value)"
+            >
+              <span>{{ opt.label }}</span>
+              <i v-if="Number(store.state.autoRefreshSec) === opt.value" class="fas fa-check small ms-2"></i>
+            </button>
+          </li>
+        </ul>
       </div>
 
-      <button class="btn btn-outline-primary btn-sm" type="button" @click="store.triggerRefresh()" title="立即刷新当前页面数据">
+      <button class="btn btn-outline-secondary btn-sm" type="button" @click="store.triggerRefresh()" title="立即刷新当前页面数据">
         <i class="fas fa-sync-alt me-1"></i>刷新
       </button>
 
@@ -56,7 +76,7 @@
           data-bs-toggle="dropdown"
           aria-expanded="false"
         >
-          <i class="fas fa-user-shield text-info"></i>
+          <i class="fas fa-user-shield text-muted-custom"></i>
           <span class="fw-bold">{{ store.state.currentUser?.display_name || store.state.currentUser?.username || '用户' }}</span>
           <span class="badge" :class="roleBadgeClass">{{ store.userRoleLabel.value }}</span>
         </button>
@@ -99,6 +119,19 @@ const NAV_META = {
 
 const pageTitle = computed(() => (NAV_META[store.state.activeNav] || NAV_META.dashboard)[0]);
 const pageSubtitle = computed(() => (NAV_META[store.state.activeNav] || NAV_META.dashboard)[1]);
+
+const AUTO_REFRESH_OPTIONS = [
+  { value: 0, label: '自动: 关闭' },
+  { value: 15, label: '自动: 15s' },
+  { value: 30, label: '自动: 30s' },
+  { value: 60, label: '自动: 1m' }
+];
+
+const autoRefreshLabel = computed(() => {
+  const cur = Number(store.state.autoRefreshSec) || 0;
+  const hit = AUTO_REFRESH_OPTIONS.find((o) => o.value === cur);
+  return hit ? hit.label : '自动: 关闭';
+});
 
 const roleBadgeClass = computed(() => {
   if (store.isAdmin.value) return 'bg-danger-subtle text-danger border border-danger';
