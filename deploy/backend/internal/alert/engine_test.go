@@ -388,3 +388,71 @@ func TestSendAlertNotifications_WebhookAndEmailParallel(t *testing.T) {
 		t.Fatalf("expected both webhook and green recovery email sent: webhookHit=%v rcpts=%v", webhookHit, rcpts)
 	}
 }
+
+func TestPortScanAlertEvent_ExternalAndInternalTargets(t *testing.T) {
+	rule := model.AlertRule{
+		ID:                "builtin-port-scan",
+		Name:              "单源端口扫描告警",
+		RuleType:          "PORT_SCAN_ATTACK",
+		WarningThreshold:  100,
+		CriticalThreshold: 250,
+	}
+
+	// External scanner targeting internal host (RFC 5737 public src -> RFC 1918 victim)
+	extHit := model.PortScanSourceHit{
+		SrcIP:        "203.0.113.55",
+		ScannedPorts: 126,
+		TargetCount:  1,
+		FlowCount:    133,
+		TotalBytes:   962690,
+		ExporterIP:   "198.51.100.1",
+		Targets: []model.PortScanTarget{
+			{TargetIP: "10.0.1.25", ScannedPorts: 126, FlowCount: 133, TotalBytes: 962690, SamplePorts: []string{"TCP/22", "TCP/80", "TCP/443", "TCP/445"}},
+		},
+	}
+	extEv := buildPortScanAlertEvent(rule, extHit, "k-ext", SeverityHigh, 100, nil)
+	if !strings.Contains(extEv.Title, "外部扫描告警") || extEv.Metrics["scan_scope"] != "external" {
+		t.Fatalf("unexpected external scan event header: title=%q scope=%v", extEv.Title, extEv.Metrics["scan_scope"])
+	}
+	if !strings.Contains(extEv.Description, "10.0.1.25") || !strings.Contains(extEv.Description, "TCP/445") {
+		t.Fatalf("expected target IP and sampled ports in description, got: %s", extEv.Description)
+	}
+	if len(extEv.TopInternalIPs) != 1 || extEv.TopInternalIPs[0].IP != "10.0.1.25" {
+		t.Fatalf("external scan should attribute internal victim target, got: %+v", extEv.TopInternalIPs)
+	}
+
+	// Round-trip through JSON to verify notifier extraction from persisted metrics_json
+	rawMetrics, _ := json.Marshal(extEv.Metrics)
+	var decoded map[string]interface{}
+	_ = json.Unmarshal(rawMetrics, &decoded)
+	extEv.Metrics = decoded
+	_, md := formatAlertMarkdown(extEv, false)
+	_, htmlBody := formatAlertHTML(extEv, false)
+	if !strings.Contains(md, "10.0.1.25") || !strings.Contains(md, "TCP/22") || !strings.Contains(htmlBody, "TCP/445") {
+		t.Fatalf("expected targets and ports in both markdown and HTML notifications:\nmd=%s\nhtml=%s", md, htmlBody)
+	}
+
+	// Internal scanner
+	intHit := model.PortScanSourceHit{
+		SrcIP:        "10.0.2.44",
+		ScannedPorts: 320,
+		TargetCount:  2,
+		FlowCount:    410,
+		TotalBytes:   68662,
+		ExporterIP:   "198.51.100.1",
+		Targets: []model.PortScanTarget{
+			{TargetIP: "10.0.3.10", ScannedPorts: 320, FlowCount: 350, SamplePorts: []string{"TCP/135", "TCP/445"}},
+			{TargetIP: "10.0.3.11", ScannedPorts: 110, FlowCount: 60, SamplePorts: []string{"TCP/22"}},
+		},
+	}
+	intEv := buildPortScanAlertEvent(rule, intHit, "k-int", SeverityCritical, 250, nil)
+	if !strings.Contains(intEv.Title, "内部扫描告警") || intEv.Metrics["scan_scope"] != "internal" {
+		t.Fatalf("unexpected internal scan event header: title=%q scope=%v", intEv.Title, intEv.Metrics["scan_scope"])
+	}
+	if len(intEv.TopInternalIPs) != 1 || intEv.TopInternalIPs[0].IP != "10.0.2.44" {
+		t.Fatalf("internal scan should list scanner source IP in TopInternalIPs, got: %+v", intEv.TopInternalIPs)
+	}
+	if !strings.Contains(intEv.Description, "10.0.3.10") || !strings.Contains(intEv.Description, "10.0.3.11") {
+		t.Fatalf("expected both victim IPs in internal scan description, got: %s", intEv.Description)
+	}
+}

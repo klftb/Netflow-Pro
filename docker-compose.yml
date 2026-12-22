@@ -16,10 +16,23 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_NUM_PARTITIONS: 4
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # Fix: apache/kafka:3.7.0 defaults to /tmp/kafka-logs; bind to the mounted volume
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Cap Kafka buffer strictly (6h max, 1 GiB/partition * 4 = ~4 GiB total) so root disk can never fill up
+      KAFKA_LOG_RETENTION_HOURS: 6
+      KAFKA_LOG_RETENTION_BYTES: 1073741824
+      KAFKA_LOG_SEGMENT_BYTES: 134217728
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 60000
     ports:
       - "127.0.0.1:9092:9092"
     volumes:
       - kafka_data:/var/lib/kafka/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
 
 volumes:
   kafka_data:

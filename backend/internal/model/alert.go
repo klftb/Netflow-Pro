@@ -38,6 +38,29 @@ type TopInternalIPItem struct {
 	TopPeersSummary string  `json:"top_peers_summary,omitempty"`
 }
 
+// PortScanTarget captures a victim IP and sampled destination ports targeted by a scanner.
+type PortScanTarget struct {
+	TargetIP         string   `json:"target_ip"`
+	TargetHostname   string   `json:"target_hostname,omitempty"`
+	TargetSubnet     string   `json:"target_subnet,omitempty"`
+	TargetIsInternal bool     `json:"target_is_internal"`
+	ScannedPorts     uint64   `json:"scanned_ports"`
+	FlowCount        uint64   `json:"flow_count"`
+	TotalBytes       uint64   `json:"total_bytes"`
+	SamplePorts      []string `json:"sample_ports,omitempty"`
+}
+
+// PortScanSourceHit represents one scanning source aggregated with its top targeted hosts and ports.
+type PortScanSourceHit struct {
+	SrcIP        string
+	ScannedPorts uint64
+	TargetCount  uint64
+	FlowCount    uint64
+	TotalBytes   uint64
+	ExporterIP   string
+	Targets      []PortScanTarget
+}
+
 // AlertEvent represents a persisted alert instance with lifecycle state & Top Internal IP attribution
 type AlertEvent struct {
 	ID              string                 `json:"id"`

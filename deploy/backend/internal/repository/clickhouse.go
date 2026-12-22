@@ -2192,15 +2192,21 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 		rxBytes5m     uint64
 		txBytes5m     uint64
 	}
+	type devFlowTotal struct {
+		totalBytes uint64
+		flows      uint64
+		lastSeen   time.Time
+	}
 	flowStats := make(map[string]map[uint32]ifFlowStat)
+	devTotals := make(map[string]devFlowTotal)
 	var flowMu sync.Mutex
-	var aggWg sync.WaitGroup
+	var wg sync.WaitGroup
 	var aggErr error
 
-	// 1) 24h device/interface volume rollup from flows_5m (single-scan arrayJoin avoids scanning 24h of flows_raw)
-	aggWg.Add(1)
+	// 1) 24h device/interface volume rollup from flows_5m (if_index=0 stores deduplicated per-device totals; >0 stores per-interface bidirectional stats)
+	wg.Add(1)
 	go func() {
-		defer aggWg.Done()
+		defer wg.Done()
 		rollupSQL := `
 			SELECT
 				exporter_ip,
@@ -2213,7 +2219,12 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 			FROM (
 				SELECT
 					exporter_ip,
-					arrayJoin(arrayFilter(x -> x.1 > 0, [(in_snmp, 1), (out_snmp, 2)])) AS t,
+					arrayJoin(
+						arrayConcat(
+							[(toUInt32(0), toUInt8(0))],
+							arrayFilter(x -> x.1 > 0, [(toUInt32(in_snmp), toUInt8(1)), (toUInt32(out_snmp), toUInt8(2))])
+						)
+					) AS t,
 					bytes,
 					flows,
 					time_bucket
@@ -2240,6 +2251,15 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 			var lastTB time.Time
 			if fRows.Scan(&expIP, &ifIdx, &tb, &rb, &xb, &fl, &lastTB) == nil {
 				flowMu.Lock()
+				if ifIdx == 0 {
+					devTotals[expIP] = devFlowTotal{
+						totalBytes: tb,
+						flows:      fl,
+						lastSeen:   lastTB,
+					}
+					flowMu.Unlock()
+					continue
+				}
 				if _, ok := flowStats[expIP]; !ok {
 					flowStats[expIP] = make(map[uint32]ifFlowStat)
 				}
@@ -2258,9 +2278,9 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 	}()
 
 	// 2) Active 15m liveness & 5m overlap-weighted rate from tiny recent flows_raw window
-	aggWg.Add(1)
+	wg.Add(1)
 	go func() {
-		defer aggWg.Done()
+		defer wg.Done()
 		recentSQL := `
 			SELECT
 				exporter_ip,
@@ -2329,7 +2349,7 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 		}
 	}()
 
-	aggWg.Wait()
+	wg.Wait()
 	if aggErr != nil {
 		return nil, aggErr
 	}
@@ -2443,19 +2463,33 @@ func (r *ClickHouseRepo) QueryDeviceOverview(ctx context.Context) ([]model.Devic
 			return dev.Interfaces[a].TotalBytes > dev.Interfaces[b].TotalBytes
 		})
 
-		dev.TotalIfCount = len(dev.Interfaces)
-		for _, ifc := range dev.Interfaces {
-			if ifc.HasFlow {
-				dev.SamplingIfCount++
-				dev.TotalRxBps += ifc.RxBps
-				dev.TotalTxBps += ifc.TxBps
-			}
-			dev.TotalBytes += ifc.TotalBytes
-			dev.TotalFlows += ifc.FlowCount
-		}
+		dt, hasDedup := devTotals[dev.ExporterIP]
+		applyDeviceOverviewTotals(dev, dt.totalBytes, dt.flows, hasDedup)
 	}
 
 	return devices, nil
+}
+
+// applyDeviceOverviewTotals aggregates device card metrics without double-counting transit flows across LAN/WAN interfaces.
+func applyDeviceOverviewTotals(dev *model.DeviceOverviewItem, dedupTotalBytes, dedupTotalFlows uint64, hasDedup bool) {
+	dev.TotalIfCount = len(dev.Interfaces)
+	dev.SamplingIfCount = 0
+	dev.TotalRxBps = 0
+	dev.TotalTxBps = 0
+	for _, ifc := range dev.Interfaces {
+		if ifc.HasFlow {
+			dev.SamplingIfCount++
+			dev.TotalRxBps += ifc.RxBps
+			dev.TotalTxBps += ifc.TxBps
+		}
+	}
+	if hasDedup {
+		dev.TotalBytes = dedupTotalBytes
+		dev.TotalFlows = dedupTotalFlows
+	} else {
+		dev.TotalBytes = 0
+		dev.TotalFlows = 0
+	}
 }
 
 func buildAppFilterCondition(appQuery string, apps []model.AppMappingItem) string {

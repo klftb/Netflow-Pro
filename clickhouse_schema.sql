@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS ntopng.flows_raw (
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMMDD(first_switched)
 ORDER BY (first_switched, proto, exporter_ip, in_snmp, out_snmp, src_ip, dst_ip, dst_port)
-TTL first_switched + INTERVAL 30 DAY;
+TTL first_switched + INTERVAL 14 DAY;
 
 -- 2. flows_5m: 5-minute pre-aggregated rollup table (365 Days TTL)
 CREATE TABLE IF NOT EXISTS ntopng.flows_5m (
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS ntopng.flows_5m (
 ) ENGINE = SummingMergeTree((flows, bytes, pkts))
 PARTITION BY toYYYYMM(time_bucket)
 ORDER BY (time_bucket, exporter_ip, in_snmp, out_snmp, proto, src_ip, dst_ip, dst_port)
-TTL time_bucket + INTERVAL 365 DAY;
+TTL time_bucket + INTERVAL 180 DAY;
 
 -- Materialized View to feed flows_5m from flows_raw automatically
 CREATE MATERIALIZED VIEW IF NOT EXISTS ntopng.flows_5m_mv TO ntopng.flows_5m AS

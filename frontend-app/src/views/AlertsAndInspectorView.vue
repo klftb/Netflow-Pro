@@ -62,6 +62,9 @@
             <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
               <div>
                 <span class="badge me-2" :class="severityBadge(ev.severity)">{{ ev.severity }}</span>
+                <span v-if="ev.type === 'PORT_SCAN_ATTACK'" class="badge me-2" :class="ev.metrics?.scan_scope === 'external' ? 'bg-danger-subtle text-danger border border-danger' : 'bg-warning-subtle text-warning border border-warning'">
+                  {{ ev.metrics?.scan_scope === 'external' ? '外部扫描源' : '内部扫描源' }}
+                </span>
                 <span class="badge bg-secondary-subtle text-secondary me-2">{{ ev.type }}</span>
                 <span class="fw-bold">{{ ev.title }}</span>
               </div>
@@ -80,9 +83,66 @@
               (阈值: {{ ev.threshold_value }} {{ ev.unit }}) · 命中 {{ ev.hit_count }} 次
             </div>
 
+            <!-- Port Scan Targets & Sampled Ports (external & internal) -->
+            <div v-if="ev.type === 'PORT_SCAN_ATTACK' && ev.metrics?.scan_targets?.length > 0" class="mb-2">
+              <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
+                <div class="small fw-bold" :class="ev.metrics?.scan_scope === 'external' ? 'text-danger' : 'text-warning'">
+                  <i class="fas fa-bullseye me-1"></i>
+                  {{ ev.metrics?.scan_scope === 'external' ? '外部攻击源扫描的目标地址与端口：' : '内部扫描源探测的目标地址与端口：' }}
+                </div>
+                <button v-if="ev.source" type="button" class="btn btn-xs btn-outline-danger font-monospace" @click="traceIP(ev.source)">
+                  <i class="fas fa-search me-1"></i>排查扫描源 {{ ev.source }}
+                </button>
+              </div>
+              <div class="table-responsive rounded" style="border: 1px solid var(--border-color);">
+                <table class="table table-sm table-custom mb-0">
+                  <thead>
+                    <tr>
+                      <th style="min-width: 190px;">被扫目标地址</th>
+                      <th class="text-end text-nowrap">端口数</th>
+                      <th class="text-end text-nowrap">流数</th>
+                      <th>被扫端口样本（TCP/UDP）</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="t in ev.metrics.scan_targets" :key="t.target_ip">
+                      <td class="font-monospace small">
+                        <a href="javascript:void(0)" class="text-info text-decoration-none fw-bold" @click="traceIP(t.target_ip)">{{ t.target_ip }}</a>
+                        <span class="badge ms-1" :class="t.target_is_internal ? 'bg-info-subtle text-info' : 'bg-secondary-subtle text-secondary'" style="font-size: 0.66rem;">
+                          {{ t.target_is_internal ? '内网' : '外部' }}
+                        </span>
+                        <div v-if="t.target_hostname || t.target_subnet" class="text-muted-custom" style="font-size: 0.72rem;">
+                          {{ t.target_hostname }}<span v-if="t.target_subnet"> · {{ t.target_subnet }}</span>
+                        </div>
+                      </td>
+                      <td class="text-end font-monospace text-warning fw-bold text-nowrap">{{ t.scanned_ports }}</td>
+                      <td class="text-end font-monospace text-nowrap">{{ (t.flow_count || 0).toLocaleString() }}</td>
+                      <td>
+                        <div class="d-flex flex-wrap gap-1 align-items-center">
+                          <span
+                            v-for="p in (t.sample_ports || []).slice(0, 20)"
+                            :key="p"
+                            class="badge bg-secondary-subtle text-secondary border font-monospace"
+                            style="font-size: 0.7rem;"
+                          >{{ p }}</span>
+                          <span v-if="t.scanned_ports > Math.min(20, (t.sample_ports || []).length)" class="small text-muted-custom">
+                            等共 {{ t.scanned_ports }} 个端口
+                          </span>
+                          <span v-if="!t.sample_ports || !t.sample_ports.length" class="small text-muted-custom">--</span>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
             <!-- Top Offender Internal IPs -->
-            <div v-if="ev.top_internal_ips && ev.top_internal_ips.length > 0" class="mb-2">
-              <div class="small fw-bold text-warning mb-1"><i class="fas fa-crosshairs me-1"></i>线路关联 Top 占用内网 IP（点击直接排障）：</div>
+            <div v-else-if="ev.top_internal_ips && ev.top_internal_ips.length > 0" class="mb-2">
+              <div class="small fw-bold text-warning mb-1">
+                <i class="fas fa-crosshairs me-1"></i>
+                {{ ev.type === 'PORT_SCAN_ATTACK' ? '源扫描主机 / 受影响内网目标（点击直接排障）：' : '线路关联 Top 占用内网 IP（点击直接排障）：' }}
+              </div>
               <div class="d-flex flex-wrap gap-2">
                 <button
                   v-for="ipItem in ev.top_internal_ips"
@@ -588,7 +648,7 @@ const showSmtpPwd = ref(false);
 
 // IP Inspector state
 const ipQuery = ref('');
-const ipTimePreset = ref('24h');
+const ipTimePreset = ref('6h');
 const ipCustomWindow = ref({ start: '', end: '' });
 const ipExporter = ref('');
 const ipUnit = ref('Mbps');

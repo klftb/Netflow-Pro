@@ -201,7 +201,7 @@ import { useAppStore } from '../store/useAppStore';
 const store = useAppStore();
 const loading = ref(false);
 const exporting = ref(false);
-const timePreset = ref('1h');
+const timePreset = ref('6h');
 const customStart = ref('');
 const customEnd = ref('');
 

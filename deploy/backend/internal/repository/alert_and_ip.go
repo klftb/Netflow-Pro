@@ -807,14 +807,146 @@ func (r *ClickHouseRepo) QueryTopInternalIPsForInterface(
 	return items, nil
 }
 
-// QueryPortScanSources returns source IPs scanning distinct destination ports in the last 2 minutes
-func (r *ClickHouseRepo) QueryPortScanSources(ctx context.Context, minPorts uint64, ignoreCIDRs string) ([]struct {
-	SrcIP        string
-	ScannedPorts uint64
-	FlowCount    uint64
-	TotalBytes   uint64
-	ExporterIP   string
-}, error) {
+func portLabelOrder(lbl string) (proto string, port int) {
+	parts := strings.SplitN(lbl, "/", 2)
+	if len(parts) == 2 {
+		p, err := strconv.Atoi(parts[1])
+		if err == nil {
+			return parts[0], p
+		}
+		return parts[0], 999999
+	}
+	p, err := strconv.Atoi(lbl)
+	if err == nil {
+		return "", p
+	}
+	return lbl, 999999
+}
+
+func sortPortLabels(labels []string) []string {
+	out := make([]string, len(labels))
+	copy(out, labels)
+	sort.Slice(out, func(i, j int) bool {
+		pi, ni := portLabelOrder(out[i])
+		pj, nj := portLabelOrder(out[j])
+		if ni != nj {
+			return ni < nj
+		}
+		if pi != pj {
+			return pi < pj
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+type scanPairStats struct {
+	srcIP       string
+	dstIP       string
+	dpCnt       uint64
+	spCnt       uint64
+	flows       uint64
+	pkts        uint64
+	bytesSum    uint64
+	expIP       string
+	medSrcPort  float64
+	medDstPort  float64
+	samplePorts []string
+}
+
+type reversePairStats struct {
+	dpCnt uint64
+	spCnt uint64
+	flows uint64
+	pkts  uint64
+}
+
+// isReverseReplyTraffic detects server->client reply streams on high ephemeral port pairs
+// (e.g. client 10.x:59913..60174 -> server ext:35102..35225) that bypass the <32768 static filter.
+func isReverseReplyTraffic(fwd scanPairStats, rev reversePairStats) bool {
+	if rev.flows == 0 || fwd.flows == 0 {
+		return false
+	}
+	// 1. Symmetric bidirectional flow counts (at least 50% as many forward client->server flows)
+	if float64(rev.flows) < float64(fwd.flows)*0.5 {
+		return false
+	}
+	// 2. Mirrored port cardinality: many client ephemeral dst_ports vs fewer server src_ports
+	if fwd.dpCnt <= fwd.spCnt {
+		return false
+	}
+	if float64(rev.spCnt) < float64(fwd.dpCnt)*0.6 || float64(rev.dpCnt) < float64(fwd.spCnt)*0.6 {
+		return false
+	}
+	// 3. Destination ports sit in OS ephemeral range (>=32768) and higher than source ports
+	if fwd.medDstPort < 32768 || fwd.medDstPort <= fwd.medSrcPort {
+		return false
+	}
+	// 4. Multi-packet established exchange (exclude 1-2 pkt SYN/RST probe reflections)
+	if float64(rev.pkts) < float64(rev.flows)*3.0 {
+		return false
+	}
+	return true
+}
+
+func (r *ClickHouseRepo) fetchReversePairStats(ctx context.Context, candidates []scanPairStats) map[string]reversePairStats {
+	out := make(map[string]reversePairStats, len(candidates))
+	if len(candidates) == 0 {
+		return out
+	}
+	var tuples []string
+	var args []interface{}
+	seen := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		// Reverse direction: (dst_ip -> src_ip)
+		revSrc, _, err1 := ValidateIPOrCIDR(c.dstIP, false)
+		revDst, _, err2 := ValidateIPOrCIDR(c.srcIP, false)
+		if err1 != nil || err2 != nil || revSrc == "" || revDst == "" {
+			continue
+		}
+		key := revSrc + "|" + revDst
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		tuples = append(tuples, "(?, ?)")
+		args = append(args, revSrc, revDst)
+	}
+	if len(tuples) == 0 {
+		return out
+	}
+	revSQL := fmt.Sprintf(`
+		SELECT
+			src_ip,
+			dst_ip,
+			count(DISTINCT dst_port) AS dp_cnt,
+			count(DISTINCT src_port) AS sp_cnt,
+			count() AS fl,
+			sum(pkts) AS pkts_sum
+		FROM ntopng.flows_raw
+		WHERE first_switched >= now() - INTERVAL 3 MINUTE
+		  AND (src_ip, dst_ip) IN (%s)
+		GROUP BY src_ip, dst_ip
+	`, strings.Join(tuples, ","))
+
+	rows, err := r.conn.Query(ctx, revSQL, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sIP, dIP string
+		var st reversePairStats
+		if rows.Scan(&sIP, &dIP, &st.dpCnt, &st.spCnt, &st.flows, &st.pkts) == nil {
+			out[sIP+"|"+dIP] = st
+		}
+	}
+	return out
+}
+
+// QueryPortScanSources returns source IPs scanning distinct destination ports in the last 2 minutes,
+// enriched with targeted destination IPs and sampled protocol/port labels, filtering mirrored server->client replies.
+func (r *ClickHouseRepo) QueryPortScanSources(ctx context.Context, minPorts uint64, ignoreCIDRs string) ([]model.PortScanSourceHit, error) {
 	whereParts := []string{
 		"first_switched >= now() - INTERVAL 2 MINUTE",
 		// Exclude server-to-ephemeral-client response traffic (e.g. Zabbix 10050, SNMP 161, HTTPS 443 -> client >1024)
@@ -828,10 +960,16 @@ func (r *ClickHouseRepo) QueryPortScanSources(ctx context.Context, minPorts uint
 	query := fmt.Sprintf(`
 		SELECT
 			src_ip,
-			max(dp_cnt) AS scanned_ports,
-			sum(fl) AS fl_count,
-			sum(bytes_sum) AS vol,
-			any(exp_ip) AS exp_ip
+			dst_ip,
+			dp_cnt,
+			sp_cnt,
+			fl,
+			pkts_sum,
+			bytes_sum,
+			exp_ip,
+			med_sp,
+			med_dp,
+			sample_ports
 		FROM (
 			SELECT
 				src_ip,
@@ -839,16 +977,21 @@ func (r *ClickHouseRepo) QueryPortScanSources(ctx context.Context, minPorts uint
 				count(DISTINCT dst_port) AS dp_cnt,
 				count(DISTINCT src_port) AS sp_cnt,
 				count() AS fl,
+				sum(pkts) AS pkts_sum,
 				sum(bytes) AS bytes_sum,
-				any(exporter_ip) AS exp_ip
+				any(exporter_ip) AS exp_ip,
+				toFloat64(quantile(0.5)(src_port)) AS med_sp,
+				toFloat64(quantile(0.5)(dst_port)) AS med_dp,
+				groupUniqArray(30)(concat(if(proto = 6, 'TCP/', if(proto = 17, 'UDP/', concat('P', toString(proto), '/'))), toString(dst_port))) AS sample_ports
 			FROM ntopng.flows_raw
 			WHERE %s
 			GROUP BY src_ip, dst_ip
 			HAVING dp_cnt >= %d AND sp_cnt >= 3
+			ORDER BY dp_cnt DESC, fl DESC
+			LIMIT 10 BY src_ip
 		)
-		GROUP BY src_ip
-		ORDER BY scanned_ports DESC
-		LIMIT 20
+		ORDER BY dp_cnt DESC, fl DESC
+		LIMIT 200
 	`, strings.Join(whereParts, " AND "), minPorts)
 
 	rows, err := r.conn.Query(ctx, query)
@@ -857,24 +1000,71 @@ func (r *ClickHouseRepo) QueryPortScanSources(ctx context.Context, minPorts uint
 	}
 	defer rows.Close()
 
-	var res []struct {
-		SrcIP        string
-		ScannedPorts uint64
-		FlowCount    uint64
-		TotalBytes   uint64
-		ExporterIP   string
-	}
+	var candidates []scanPairStats
 	for rows.Next() {
-		var row struct {
-			SrcIP        string
-			ScannedPorts uint64
-			FlowCount    uint64
-			TotalBytes   uint64
-			ExporterIP   string
+		var c scanPairStats
+		if err := rows.Scan(&c.srcIP, &c.dstIP, &c.dpCnt, &c.spCnt, &c.flows, &c.pkts, &c.bytesSum, &c.expIP, &c.medSrcPort, &c.medDstPort, &c.samplePorts); err != nil {
+			continue
 		}
-		if rows.Scan(&row.SrcIP, &row.ScannedPorts, &row.FlowCount, &row.TotalBytes, &row.ExporterIP) == nil {
-			res = append(res, row)
+		candidates = append(candidates, c)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, rErr
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	// Single batched reverse-direction lookup only when candidates exist (zero overhead during normal polls)
+	revMap := r.fetchReversePairStats(ctx, candidates)
+
+	bySrc := make(map[string]*model.PortScanSourceHit)
+	for _, c := range candidates {
+		if rev, ok := revMap[c.dstIP+"|"+c.srcIP]; ok && isReverseReplyTraffic(c, rev) {
+			continue
 		}
+		hit, ok := bySrc[c.srcIP]
+		if !ok {
+			hit = &model.PortScanSourceHit{
+				SrcIP:      c.srcIP,
+				ExporterIP: c.expIP,
+			}
+			bySrc[c.srcIP] = hit
+		}
+		if c.dpCnt > hit.ScannedPorts {
+			hit.ScannedPorts = c.dpCnt
+			hit.ExporterIP = c.expIP
+		}
+		hit.TargetCount++
+		hit.FlowCount += c.flows
+		hit.TotalBytes += c.bytesSum
+		hit.Targets = append(hit.Targets, model.PortScanTarget{
+			TargetIP:     c.dstIP,
+			ScannedPorts: c.dpCnt,
+			FlowCount:    c.flows,
+			TotalBytes:   c.bytesSum,
+			SamplePorts:  sortPortLabels(c.samplePorts),
+		})
+	}
+
+	res := make([]model.PortScanSourceHit, 0, len(bySrc))
+	for _, h := range bySrc {
+		sort.Slice(h.Targets, func(i, j int) bool {
+			if h.Targets[i].ScannedPorts != h.Targets[j].ScannedPorts {
+				return h.Targets[i].ScannedPorts > h.Targets[j].ScannedPorts
+			}
+			return h.Targets[i].FlowCount > h.Targets[j].FlowCount
+		})
+		res = append(res, *h)
+	}
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].ScannedPorts != res[j].ScannedPorts {
+			return res[i].ScannedPorts > res[j].ScannedPorts
+		}
+		return res[i].FlowCount > res[j].FlowCount
+	})
+	if len(res) > 20 {
+		res = res[:20]
 	}
 	return res, nil
 }

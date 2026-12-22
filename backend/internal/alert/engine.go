@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -651,12 +652,148 @@ func (e *Engine) evalSpikeRule(
 	}
 }
 
+func isPrivateIPFallback(raw string) bool {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return false
+	}
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()
+}
+
+func formatScanTargetSummary(targets []model.PortScanTarget, maxTargets int) string {
+	if len(targets) == 0 {
+		return ""
+	}
+	if maxTargets <= 0 || maxTargets > len(targets) {
+		maxTargets = len(targets)
+	}
+	parts := make([]string, 0, maxTargets)
+	for i := 0; i < maxTargets; i++ {
+		t := targets[i]
+		label := t.TargetIP
+		if t.TargetHostname != "" {
+			label = fmt.Sprintf("%s (%s)", t.TargetHostname, t.TargetIP)
+		}
+		if len(t.SamplePorts) > 0 {
+			show := t.SamplePorts
+			suffix := ""
+			if uint64(len(show)) > 8 {
+				show = show[:8]
+			}
+			if t.ScannedPorts > uint64(len(show)) {
+				suffix = fmt.Sprintf(" 等共 %d 端口", t.ScannedPorts)
+			}
+			parts = append(parts, fmt.Sprintf("%s [%s%s]", label, strings.Join(show, ", "), suffix))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (%d 端口)", label, t.ScannedPorts))
+		}
+	}
+	return strings.Join(parts, "；")
+}
+
+func buildPortScanAlertEvent(rule model.AlertRule, h model.PortScanSourceHit, dedupKey, severity string, thresh float64, res *repository.IPResolver) model.AlertEvent {
+	isInternalSrc := isPrivateIPFallback(h.SrcIP)
+	hostname := ""
+	if res != nil {
+		isInternalSrc = res.IsInternalIP(h.SrcIP)
+		_, hostname, _ = res.Resolve(h.SrcIP)
+	}
+	hostTag := h.SrcIP
+	if hostname != "" {
+		hostTag = fmt.Sprintf("%s (%s)", hostname, h.SrcIP)
+	}
+
+	targets := make([]model.PortScanTarget, len(h.Targets))
+	copy(targets, h.Targets)
+	for i := range targets {
+		t := &targets[i]
+		t.TargetIsInternal = isPrivateIPFallback(t.TargetIP)
+		if res != nil {
+			t.TargetIsInternal = res.IsInternalIP(t.TargetIP)
+			_, hn, _, sub, _ := res.ResolveDetail(t.TargetIP)
+			t.TargetHostname = hn
+			t.TargetSubnet = sub
+		}
+	}
+
+	scanScope := "external"
+	scopeTitle := "外部扫描告警"
+	descLead := fmt.Sprintf("外部攻击源 %s 在最近 2 分钟内发起 %d 条流探测，命中 %d 个目标地址（单目标最高 %d 端口）", hostTag, h.FlowCount, h.TargetCount, h.ScannedPorts)
+	var topItems []model.TopInternalIPItem
+
+	if isInternalSrc {
+		scanScope = "internal"
+		scopeTitle = "内部扫描告警"
+		descLead = fmt.Sprintf("内网源主机 %s 在最近 2 分钟内发起 %d 条流探测，命中 %d 个目标地址（单目标最高 %d 端口），请核查是否失陷或未加白扫描器", hostTag, h.FlowCount, h.TargetCount, h.ScannedPorts)
+		topItems = append(topItems, model.TopInternalIPItem{
+			IP:            h.SrcIP,
+			Hostname:      hostname,
+			TxBytes:       h.TotalBytes,
+			TotalBytes:    h.TotalBytes,
+			FormattedRate: fmt.Sprintf("源 %d ports/2m", h.ScannedPorts),
+			SharePct:      100,
+		})
+	} else {
+		// External scan: populate TopInternalIPs with victim internal targets instead of the public attacker IP
+		for _, t := range targets {
+			if !t.TargetIsInternal || len(topItems) >= 5 {
+				continue
+			}
+			portsPreview := strings.Join(t.SamplePorts, ",")
+			if len(t.SamplePorts) > 6 {
+				portsPreview = strings.Join(t.SamplePorts[:6], ",") + "..."
+			}
+			topItems = append(topItems, model.TopInternalIPItem{
+				IP:              t.TargetIP,
+				Hostname:        t.TargetHostname,
+				SubnetName:      t.TargetSubnet,
+				RxBytes:         t.TotalBytes,
+				TotalBytes:      t.TotalBytes,
+				FormattedRate:   fmt.Sprintf("被扫 %d ports", t.ScannedPorts),
+				TopPeersSummary: portsPreview,
+			})
+		}
+	}
+
+	desc := descLead
+	if tgtSummary := formatScanTargetSummary(targets, 3); tgtSummary != "" {
+		desc += "；主要目标及端口: " + tgtSummary
+	}
+
+	return model.AlertEvent{
+		DedupKey:       dedupKey,
+		RuleID:         rule.ID,
+		RuleName:       rule.Name,
+		Type:           rule.RuleType,
+		Severity:       severity,
+		ExporterIP:     h.ExporterIP,
+		Source:         h.SrcIP,
+		Title:          fmt.Sprintf("%s: %s 探测 %d 个目标 / 最高 %d 端口", scopeTitle, hostTag, h.TargetCount, h.ScannedPorts),
+		Description:    desc,
+		MetricValue:    float64(h.ScannedPorts),
+		ThresholdValue: thresh,
+		Unit:           "端口",
+		TopInternalIPs: topItems,
+		Metrics: map[string]interface{}{
+			"scan_scope":           scanScope,
+			"attacker_ip":          h.SrcIP,
+			"attacker_is_internal": isInternalSrc,
+			"scanned_ports":        h.ScannedPorts,
+			"target_count":         h.TargetCount,
+			"total_packets":        h.FlowCount,
+			"total_bytes":          h.TotalBytes,
+			"scan_targets":         targets,
+		},
+	}
+}
+
 func (e *Engine) evalPortScanRule(ctx context.Context, rule model.AlertRule, activeKeys map[string]bool) {
 	minPorts := uint64(math.Max(rule.WarningThreshold, 10))
 	hits, err := e.repo.QueryPortScanSources(ctx, minPorts, rule.IgnoreCIDRs)
 	if err != nil {
 		return
 	}
+	res := e.getResolver()
 	for _, h := range hits {
 		if rule.ExporterIP != "" && rule.ExporterIP != h.ExporterIP {
 			continue
@@ -669,43 +806,7 @@ func (e *Engine) evalPortScanRule(ctx context.Context, rule model.AlertRule, act
 			continue
 		}
 
-		hostname := ""
-		if res := e.getResolver(); res != nil {
-			_, hostname, _ = res.Resolve(h.SrcIP)
-		}
-		hostTag := h.SrcIP
-		if hostname != "" {
-			hostTag = fmt.Sprintf("%s (%s)", hostname, h.SrcIP)
-		}
-
-		e.recordOrUpdateAlert(ctx, rule, model.AlertEvent{
-			DedupKey:       dedupKey,
-			RuleID:         rule.ID,
-			RuleName:       rule.Name,
-			Type:           rule.RuleType,
-			Severity:       severity,
-			ExporterIP:     h.ExporterIP,
-			Source:         h.SrcIP,
-			Title:          fmt.Sprintf("异常端口扫描告警: 源主机 %s 短时探测 %d 个端口", hostTag, h.ScannedPorts),
-			Description:    fmt.Sprintf("在最近 2 分钟内向 %d 个不同目标端口发起 %d 条流连接，请核查是否失陷或未加入白名单扫描器", h.ScannedPorts, h.FlowCount),
-			MetricValue:    float64(h.ScannedPorts),
-			ThresholdValue: thresh,
-			Unit:           "端口",
-			TopInternalIPs: []model.TopInternalIPItem{{
-				IP:            h.SrcIP,
-				Hostname:      hostname,
-				TxBytes:       h.TotalBytes,
-				TotalBytes:    h.TotalBytes,
-				FormattedRate: fmt.Sprintf("%d ports/2m", h.ScannedPorts),
-				SharePct:      100,
-			}},
-			Metrics: map[string]interface{}{
-				"attacker_ip":   h.SrcIP,
-				"scanned_ports": h.ScannedPorts,
-				"total_packets": h.FlowCount,
-				"total_bytes":   h.TotalBytes,
-			},
-		})
+		e.recordOrUpdateAlert(ctx, rule, buildPortScanAlertEvent(rule, h, dedupKey, severity, thresh, res))
 	}
 }
 

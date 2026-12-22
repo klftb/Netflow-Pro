@@ -48,7 +48,7 @@
             <div class="row g-2 text-center mb-3">
               <div class="col-4">
                 <div class="p-2 rounded" style="background: var(--bg-body); border: 1px solid var(--border-color);">
-                  <div class="small text-muted-custom">入向 Tx/Rx</div>
+                  <div class="small text-muted-custom">入向 Rx</div>
                   <div class="fw-bold font-monospace text-rx-val small">{{ formatBps(dev.total_rx_bps) }}</div>
                 </div>
               </div>
@@ -59,7 +59,7 @@
                 </div>
               </div>
               <div class="col-4">
-                <div class="p-2 rounded" style="background: var(--bg-body); border: 1px solid var(--border-color);">
+                <div class="p-2 rounded" style="background: var(--bg-body); border: 1px solid var(--border-color);" title="按设备去重统计（每条流仅计一次，避免 LAN/WAN 双口重复累加）">
                   <div class="small text-muted-custom">24h 总量</div>
                   <div class="fw-bold font-monospace text-info-val small">{{ formatBytes(dev.total_bytes) }}</div>
                 </div>
@@ -133,7 +133,15 @@
           <tbody>
             <tr v-for="iface in filteredInterfaces" :key="iface.if_index">
               <td class="font-monospace text-muted-custom">{{ iface.if_index }}</td>
-              <td class="fw-bold font-monospace">{{ iface.if_name || `if-${iface.if_index}` }}</td>
+              <td class="fw-bold font-monospace">
+                <span>{{ iface.if_name || `if-${iface.if_index}` }}</span>
+                <span
+                  v-if="getInterfaceKindBadge(iface)"
+                  class="badge ms-1"
+                  :class="getInterfaceKindBadge(iface).cls"
+                  style="font-size: 0.65rem; font-weight: 500; font-family: inherit;"
+                >{{ getInterfaceKindBadge(iface).label }}</span>
+              </td>
               <td class="small" style="max-width: 240px;">
                 <div v-if="iface.if_alias" class="text-info">{{ iface.if_alias }}</div>
                 <div v-else-if="iface.if_descr && iface.if_descr !== iface.if_name" class="text-muted-custom">{{ iface.if_descr }}</div>
@@ -228,6 +236,26 @@ const filteredInterfaces = computed(() => {
     );
   });
 });
+
+function getInterfaceKindBadge(iface) {
+  const name = (iface.if_name || '').trim();
+  const alias = (iface.if_alias || '').trim();
+  const descr = (iface.if_descr || '').trim();
+  const combined = `${name} ${iface.display_name || ''} ${descr}`.toLowerCase();
+  if (/^vlan[-_\s.]?\d+/i.test(name) || /\bvlan\s*\d+/i.test(descr)) {
+    return { label: 'VLAN/内网', cls: 'bg-info-subtle text-info border border-info-subtle' };
+  }
+  if (/(ssl\.root|ipsec|spoke|vpn|\btun\b|^tun_|l2t\.)/i.test(combined)) {
+    return { label: 'VPN/隧道', cls: 'bg-warning-subtle text-warning border border-warning-subtle' };
+  }
+  if (!alias && /^Port #\d+$/i.test(name)) {
+    return { label: '未收录', cls: 'bg-secondary-subtle text-secondary border border-secondary-subtle' };
+  }
+  if (/(mpls|pppoe|\bctc\b|\bcnc\b|\bwan\b|\bisp\b)/i.test(alias)) {
+    return { label: 'WAN/专线', cls: 'bg-primary-subtle text-primary border border-primary-subtle' };
+  }
+  return null;
+}
 
 function openDeviceSubView(dev) {
   selectedDeviceIp.value = dev.exporter_ip;

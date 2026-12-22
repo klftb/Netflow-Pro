@@ -132,7 +132,7 @@ export function formatLocalDateTimeStr(dateObj) {
   return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())} ${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}:${pad(dateObj.getSeconds())}`;
 }
 
-export function resolveTimeWindow(preset = '24h', customStart = '', customEnd = '') {
+export function resolveTimeWindow(preset = '6h', customStart = '', customEnd = '') {
   const now = new Date();
   if (preset === 'custom' && customStart && customEnd) {
     const normalize = (v) => (v.length === 16 ? `${v.replace('T', ' ')}:00` : v.replace('T', ' '));

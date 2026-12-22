@@ -232,3 +232,79 @@ func TestAggregateSubnetsByIPStats(t *testing.T) {
 		t.Fatalf("unexpected group 1 aggregation: %+v", out[1])
 	}
 }
+
+func TestSortPortLabels(t *testing.T) {
+	sorted := sortPortLabels([]string{"TCP/443", "UDP/53", "TCP/22", "TCP/135", "UDP/161", "TCP/22"})
+	want := []string{"TCP/22", "TCP/22", "UDP/53", "TCP/135", "UDP/161", "TCP/443"}
+	for i, w := range want {
+		if sorted[i] != w {
+			t.Fatalf("index %d: got %q, want %q (all=%v)", i, sorted[i], w, sorted)
+		}
+	}
+}
+
+func TestIsReverseReplyTraffic(t *testing.T) {
+	// 1. Server->client mirrored reply on high ports (real false positive pattern) -> must suppress
+	replyFwd := scanPairStats{
+		srcIP: "203.0.113.67", dstIP: "10.0.10.44",
+		dpCnt: 261, spCnt: 132, flows: 263, pkts: 6113,
+		medSrcPort: 35130, medDstPort: 59915,
+	}
+	replyRev := reversePairStats{dpCnt: 132, spCnt: 261, flows: 263, pkts: 5552}
+	if !isReverseReplyTraffic(replyFwd, replyRev) {
+		t.Fatal("expected mirrored high-port server->client reply traffic to be suppressed")
+	}
+
+	// 2. Original client->server initiator direction -> must NOT be suppressed as a reply
+	initFwd := scanPairStats{
+		srcIP: "10.0.10.44", dstIP: "203.0.113.67",
+		dpCnt: 132, spCnt: 261, flows: 263, pkts: 5552,
+		medSrcPort: 59915, medDstPort: 35130,
+	}
+	initRev := reversePairStats{dpCnt: 261, spCnt: 132, flows: 263, pkts: 6113}
+	if isReverseReplyTraffic(initFwd, initRev) {
+		t.Fatal("client->server initiator direction must not be suppressed as reverse reply")
+	}
+
+	// 3. Real one-way SYN scan (no reverse flows) -> must NOT be suppressed
+	synScan := scanPairStats{
+		srcIP: "203.0.113.88", dstIP: "10.0.1.5",
+		dpCnt: 500, spCnt: 20, flows: 500, pkts: 500,
+		medSrcPort: 45000, medDstPort: 48000,
+	}
+	if isReverseReplyTraffic(synScan, reversePairStats{}) {
+		t.Fatal("one-way scan with no reverse traffic must never be suppressed")
+	}
+
+	// 4. High-port scan receiving only 1-pkt RST replies -> must NOT be suppressed
+	rstRev := reversePairStats{dpCnt: 20, spCnt: 500, flows: 500, pkts: 500}
+	if isReverseReplyTraffic(synScan, rstRev) {
+		t.Fatal("scan receiving only 1-pkt RST responses must not be suppressed")
+	}
+}
+
+func TestApplyDeviceOverviewTotals_NoDoubleCount(t *testing.T) {
+	dev := &model.DeviceOverviewItem{
+		ExporterIP: "198.51.100.1",
+		Interfaces: []model.DeviceInterfaceStat{
+			{IfIndex: 6, IfName: "port13", HasFlow: true, TotalBytes: 1000, FlowCount: 10, RxBps: 800, TxBps: 200},
+			{IfIndex: 18, IfName: "Vlan-901", HasFlow: true, TotalBytes: 1000, FlowCount: 10, RxBps: 200, TxBps: 800},
+			{IfIndex: 17, IfName: "Vlan-12", HasFlow: false, TotalBytes: 500, FlowCount: 5, RxBps: 999, TxBps: 999},
+		},
+	}
+	applyDeviceOverviewTotals(dev, 1000, 10, true)
+	if dev.TotalIfCount != 3 || dev.SamplingIfCount != 2 {
+		t.Fatalf("unexpected interface counts: total=%d sampling=%d", dev.TotalIfCount, dev.SamplingIfCount)
+	}
+	if dev.TotalBytes != 1000 || dev.TotalFlows != 10 {
+		t.Fatalf("expected deduplicated totals (1000, 10), got (%d, %d)", dev.TotalBytes, dev.TotalFlows)
+	}
+	if dev.TotalRxBps != 1000 || dev.TotalTxBps != 1000 {
+		t.Fatalf("expected active rx/tx sum (1000, 1000), got (%.0f, %.0f)", dev.TotalRxBps, dev.TotalTxBps)
+	}
+
+	applyDeviceOverviewTotals(dev, 0, 0, false)
+	if dev.TotalBytes != 0 || dev.TotalFlows != 0 {
+		t.Fatalf("expected zero totals when hasDedup=false, got (%d, %d)", dev.TotalBytes, dev.TotalFlows)
+	}
+}

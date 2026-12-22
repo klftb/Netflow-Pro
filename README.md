@@ -1,8 +1,8 @@
 # NetFlow Pro 流量智能分析平台 - Rocky Linux 8.10 部署与安装手册 (v2.1 正式版)
 
-> **发布版本**: `v2.1` | **更新日期**: `2026-12-21`  
+> **发布版本**: `v2.1` | **更新日期**: `2026-12-22`  
 > **核心改进**:  
-> - **v2.1 体验优化、性能修复与同步升级**: 趋势图 CIDR 超网折叠优化（SQL 体积缩减 96%，24h 单设备从超时恢复至 ~1.2s）+ 单次 `timeSlots` 计算 + `rows.Err()` 透传；趋势图支持横向框选时间联动刷新桑基图与 TopN；TopN「对象 / 标识」完整双行展示且下钻 IP 透传时间窗口与设备过滤；告警新增 SMTP 邮件告警通道（支持 `none` 内网中继 `PLAIN/LOGIN` 及 `starttls`/`ssl` 严格 TLS 校验）与规则一键开启/关闭开关；修复侧边栏折叠文字溢出与 ECharts Y 轴标签裁剪；LibreNMS 设备名/接口备注 (`ifAlias`) 同步防覆写与 `init_clickhouse.sql` 幂等保护；NetBox 4.x `scope`/`vrf` 兼容 + `?fields=` / `?last_updated__gte=` 增量游标同步 + `/core/object-changes/` 删除对账 + `subnets-summary` 30s 内存 TTL 缓存（增量同步 ~168ms、缓存读取 ~5ms）。
+> - **v2.1（含 2026-12-22 稳定性与精度更新）**: 趋势图 CIDR 超网折叠优化（SQL 体积缩减 96%，24h 单设备从超时恢复至 ~1.2s）+ 单次 `timeSlots` 计算 + `rows.Err()` 透传；趋势图支持横向框选时间联动刷新桑基图与 TopN；TopN「对象 / 标识」完整双行展示且下钻 IP 透传时间窗口与设备过滤；告警新增 SMTP 邮件告警通道（支持 `none` 内网中继 `PLAIN/LOGIN` 及 `starttls`/`ssl` 严格 TLS 校验）、规则一键开启/关闭开关、外部/内部扫描目标 IP 与端口明细及反向回包误报过滤；修复设备总览 24h 总量/流数跨口翻倍累加并增加 `VLAN/内网`、`VPN/隧道`、`未收录`、`WAN/专线` 接口徽标；修复 Kafka 卷挂载与 `6h` / `1 GiB` per partition 磁盘上限保护，收敛 `flows_raw` `14d` / `flows_5m` `180d` TTL，全站默认面板窗口统一为 `6H`；修复侧边栏折叠文字溢出与 ECharts Y 轴标签裁剪；LibreNMS 设备名/接口备注 (`ifAlias`) 同步防覆写与 `init_clickhouse.sql` 幂等保护；NetBox 4.x `scope`/`vrf` 兼容 + `?fields=` / `?last_updated__gte=` 增量游标同步 + `/core/object-changes/` 删除对账 + `subnets-summary` 30s 内存 TTL 缓存（增量同步 ~168ms、缓存读取 ~5ms）。
 > - **v2.0 性能规模化与企业级治理 (Phase 2 + Phase 3)**: 设备总览后台 Worker Pool 并发缓存（8 Worker + `flows_5m`），Kafka 3.7 KRaft 削峰缓冲闭环，CIDR 精准内网判别、TopN 源/目的/会话对切换、动态 `app_mapping` 下拉、五元组真分页 + CSV 导出 + 值守自动刷新 + 基线对比曲线；Vue 3 + Vite 全模块离线前端经 Go `embed.FS` 内嵌单二进制发布（零外部 CDN + `'self'` CSP），RBAC 视图隔离与强密码策略，`ntopng.audit_logs` 操作审计与行级数据分权，NetBox 部门/Site 联动 95 峰值计费报表（CSV/HTML/PDF 导出及 Webhook 定时推送）。
 
 ---
@@ -21,7 +21,7 @@
 - **磁盘分区与容量规划（重要，避免根分区爆满）**：
   - **避开 Rocky 默认分区陷阱**：Rocky Linux 安装器默认“自动分区”时，往往只给 `/` 分配 `50~60GB`，而把剩余几十至上百 GB 全部划分给几乎用不到的 `/home`（且 XFS 文件系统不支持直接在线缩小）。
   - **装机分区建议**：部署前请使用**自定义分区**——将 `/home` 仅保留 `2GB~5GB`，把其余空间全部划给 `/`，或者**单独挂载一块大容量独立数据盘到 `/var/lib/clickhouse`**（系统盘与流量数据物理隔离，最推荐）。
-  - **空间容量估算**：原始流表 `flows_raw`（默认 `30天 TTL`）稳定占用约 `8GB~15GB`；5分钟聚合表 `flows_5m`（默认 `365天 TTL`）按中型网络约 `4GB/月` 估算，存满 1 年约占 `48GB`（若小容量磁盘可按需调整为 `180天 TTL`）。因此 **`/` 或独立 ClickHouse 数据盘建议至少保留 `100GB+` 可用空间**。
+  - **空间容量估算**：原始流表 `flows_raw`（默认 `14天 TTL`）稳定占用约 `11GB~15GB`；5分钟聚合表 `flows_5m`（默认 `180天 TTL`）按中型网络约 `4GB~6GB/月` 估算，存满半年约占 `34GB~38GB`（配合 Kafka `~4GB` 上限及系统缓存，稳态约 `60GB~70GB`；若需更长保留周期，建议单独挂载大容量数据盘到 `/var/lib/clickhouse` 并按需调大 TTL）。因此 **`/` 或独立 ClickHouse 数据盘建议至少保留 `100GB+` 可用空间**。
 - **CPU 指令集要求（重要）**：
   - ClickHouse 24+ 要求 CPU 支持 **`AVX2` 指令集**；
   - 若在 KVM / Proxmox / VMware 虚拟机中部署，**必须将虚拟机 CPU 模型设置为 `host`（宿主机直通模式）**，不可使用默认的 `qemu64`/`kvm64`（否则会报 `status=132/SIGILL` 非法指令崩溃）。
@@ -778,6 +778,18 @@ bash /root/deploy_phase3/upgrade_phase3.sh
 
 ## 十六、版本变更说明（v2.0 与 v2.1）
 
+### v2.1 后续稳定性与精度更新（2026-12-22）
+#### 新增与增强
+- **扫描告警目标与端口明细**：外部扫描告警与内部扫描告警均补充被扫描目标 IP 及抽样协议/端口清单（复用 `metrics_json` 存储，零 DDL 变更），并在 Webhook Markdown、HTML 邮件卡片与 Web 告警详情表格中展示，支持点击目标 IP 或扫描源一键下钻 IP 画像排查。
+- **接口类型可视化徽标**：设备接口监控列表新增 `VLAN/内网`、`VPN/隧道`、`未收录`、`WAN/专线` 徽标，并修复设备卡片 `入向 Tx/Rx` 标签笔误为 `入向 Rx` 及补充 `24h 总量` 去重说明提示，避免将逻辑子接口与物理 WAN 口混淆。
+- **默认 `6H` 面板窗口**：大屏、流量分析、告警 IP 排查及前端 API 工具默认查询时间窗口统一调整为 `6H`，兼顾首屏加载性能与近期异常排查。
+
+#### 可靠性加固与 Bug 修复
+- **设备总览 24h 总量/流数去重修复**：`QueryDeviceOverview` 改为在单遍 `flows_5m` `arrayJoin` 中新增 `if_index = 0` 设备级汇总行计算真实去重 `TotalBytes` / `TotalFlows`（每条流仅计一次，消除跨 LAN/WAN 双口转发导致的约 2 倍累加）；单接口双向统计与设备 `TotalRxBps` / `TotalTxBps` 口径保持不变，并补充单元测试 `TestApplyDeviceOverviewTotals_NoDoubleCount`。
+- **扫描告警反向回包误报过滤**：`QueryPortScanSources` 新增 `fetchReversePairStats` 与 `isReverseReplyTraffic` 4 重判定（反向流比例、端口基数镜像匹配、高位临时目的端口中位数及回包平均包数），抑制镜像回包导致的伪“外部扫描”，同时保留真实客户端发起方与单向扫描/RST 扫描告警。
+- **Kafka 持久化卷与磁盘容量上限修复**：修复 `docker-compose.yml` 中 `apache/kafka:3.7.0` 默认写入容器 `/tmp/kafka-logs` 导致根分区打满断流的问题，显式配置 `KAFKA_LOG_DIRS=/var/lib/kafka/data` 绑定持久化卷、`KAFKA_AUTO_CREATE_TOPICS_ENABLE=true`，并设置 `6h` 保留期、单分区 `1 GiB`（4 分区约 `4 GiB` 上限）、`128 MiB` 分段、`60s` 清理检查周期及 Docker `json-file` 日志轮转（`50m × 3`）。
+- **ClickHouse TTL 容量基线收敛**：`clickhouse_schema.sql` 与 `deploy/sql/init_clickhouse.sql` 将 `flows_raw` TTL 由 `30 DAY` 调整为 `14 DAY`、`flows_5m` TTL 由 `365 DAY` 调整为 `180 DAY`，避免小容量根分区长期堆积溢满。
+
 ### v2.1（2026-12-21）
 #### 新增功能
 - **告警 SMTP 邮件通知**：支持与 Webhook 并行推送告警触发/恢复 HTML 卡片（含 Top 3 内网 IP 归因、RFC 2047 UTF-8 主题及 XSS 转义），支持 `none`（仅内网中继明文 `AUTH PLAIN/LOGIN`）、`starttls`、`ssl` 三种模式。
@@ -788,7 +800,7 @@ bash /root/deploy_phase3/upgrade_phase3.sh
 
 #### 性能优化与 Bug 修复
 - **趋势查询超时与 OOM 修复**：`buildInternalIPPredicate` 增加 IPv4 CIDR 超网包含折叠，避免大量 NetBox 网段展开成巨型 SQL；`flows_raw` 分支改为单次 `timeSlots` 计算；`QueryTrafficTrend` / `QueryTopN` / `QuerySankey` 补充 `rows.Err()` 检查，防止超时被静默吞为 HTTP `200` 空数据；前端 3 张图表改为各自返回即独立渲染。
-- **TopN 与 IP 排查对齐修复**：移除 TopN「对象 / 标识」固定截断宽度，改为双行完整展示；点击 IP 下钻时透传大屏时间窗口（含自定义框选时段）与设备筛选条件，默认窗口改为 `24h`，消除与榜单总量不一致的问题。
+- **TopN 与 IP 排查对齐修复**：移除 TopN「对象 / 标识」固定截断宽度，改为双行完整展示；点击 IP 下钻时透传大屏时间窗口（含自定义框选时段）与设备筛选条件（2026-12-22 起默认窗口由 `24h` 进一步统一为 `6H`），消除与榜单总量不一致的问题。
 - **NetBox 4.x 前缀与汇总性能优化**：`FetchPrefixes` 兼容 NetBox 4.x `scope`（`dcim.site`）与 `vrf` 字段；`UpsertNetboxBusinessGroups` 改为 `PrepareBatch` 批量写入；`GetSubnetsSummary` 改用单趟 IP 聚合 + 内存 CIDR 匹配并增加 30s TTL 缓存（变更/同步后主动失效）；`BatchSaveIPHosts` 多批写入仅末尾 `OPTIMIZE TABLE` 一次。
 - **界面与数据库幂等修复**：修复侧边栏折叠后因 Bootstrap `.d-flex` `!important` 覆盖 `v-show` 导致残留文字的问题；修复 ECharts Y 轴左侧标签裁剪并动态适配时间轴格式；修复 `GetDeviceInterfaces` 查询超时（切至近 7 天 `flows_5m`）；`init_clickhouse.sql` 种子数据增加空表守卫，`upgrade_phase3.sh` 改为纯幂等 DDL，防止升级覆盖线上配置。
 

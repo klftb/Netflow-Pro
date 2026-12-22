@@ -207,7 +207,7 @@ const loading = ref(false);
 const selectedExporter = ref('');
 const customStart = ref('');
 const customEnd = ref('');
-const previousPreset = ref('24h');
+const previousPreset = ref('6h');
 const brushRangeLabel = ref('');
 
 const trendPoints = ref([]);
@@ -279,7 +279,7 @@ function applyCustom() {
 }
 
 function clearBrushSelection() {
-  const restore = previousPreset.value && previousPreset.value !== 'custom' ? previousPreset.value : '24h';
+  const restore = previousPreset.value && previousPreset.value !== 'custom' ? previousPreset.value : '6h';
   brushRangeLabel.value = '';
   customStart.value = '';
   customEnd.value = '';

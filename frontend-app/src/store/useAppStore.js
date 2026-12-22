@@ -19,7 +19,7 @@ const state = reactive({
   autoRefreshSec: Number(localStorage.getItem('netflow_auto_refresh') || '0'),
 
   // Shared Global Filter & Cross-Page State
-  timeRange: '24h',
+  timeRange: '6h',
   customTime: { start: '', end: '' },
   trendCompare: '',
   quickHeaderIp: '',
