@@ -195,7 +195,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import * as echarts from 'echarts';
-import { apiJson, apiDownload, formatBps, formatBytes, formatTimeLabel, resolveTimeWindow } from '../utils/api';
+import { apiJson, apiDownload, formatBps, formatBytes, formatTimeLabel, getChartTheme, resolveTimeWindow } from '../utils/api';
 import { useAppStore } from '../store/useAppStore';
 
 const store = useAppStore();
@@ -343,9 +343,9 @@ async function exportCSV() {
 function renderChart(points) {
   if (!chartEl.value || chartEl.value.clientWidth < 30) return;
   if (!chartInst) chartInst = echarts.init(chartEl.value);
-  const dark = store.state.isDark;
-  const axisColor = dark ? '#94a3b8' : '#475569';
-  const splitColor = dark ? '#334155' : '#e2e8f0';
+  const ct = getChartTheme(store.state.isDark);
+  const axisColor = ct.axisColor;
+  const splitColor = ct.splitColor;
   let spanSec = 3600;
   if (points.length >= 2) {
     const t0 = new Date(String(points[0].timestamp).replace(' ', 'T')).getTime();
@@ -357,7 +357,13 @@ function renderChart(points) {
   chartInst.setOption(
     {
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis', valueFormatter: (v) => formatBps(v) },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: ct.tooltipBg,
+        borderColor: ct.tooltipBorder,
+        textStyle: { color: ct.tooltipText },
+        valueFormatter: (v) => formatBps(v)
+      },
       legend: { data: ['出向 (Tx)', '入向 (Rx)'], textStyle: { color: axisColor }, top: 0 },
       grid: { left: 16, right: 24, top: 34, bottom: 26, containLabel: true },
       xAxis: { type: 'category', data: points.map((p) => formatTimeLabel(p.timestamp, spanSec)), axisLabel: { color: axisColor } },

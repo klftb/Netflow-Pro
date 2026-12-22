@@ -250,7 +250,6 @@
                 :key="sg.ip"
                 type="button"
                 class="list-group-item list-group-item-action py-1 px-2 small font-monospace"
-                style="background: var(--bg-card); color: var(--text-main); border-color: var(--border-color);"
                 @click="pickSuggestion(sg.ip)"
               >
                 <span class="fw-bold text-info">{{ sg.ip }}</span>
@@ -679,7 +678,7 @@
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import * as echarts from 'echarts';
-import { apiJson, apiDownload, formatBytes, formatRateValue, formatTimeLabel, resolveTimeWindow } from '../utils/api';
+import { apiJson, apiDownload, formatBytes, formatRateValue, formatTimeLabel, getChartTheme, resolveTimeWindow } from '../utils/api';
 import { useAppStore } from '../store/useAppStore';
 
 const store = useAppStore();
@@ -1025,9 +1024,9 @@ function renderIpChart() {
   if (!ipChartEl.value || !ipProfile.value) return;
   if (!ipChart) ipChart = echarts.init(ipChartEl.value);
   const pts = ipProfile.value.trend_points || [];
-  const dark = store.state.isDark;
-  const axisColor = dark ? '#94a3b8' : '#475569';
-  const splitColor = dark ? '#334155' : '#e2e8f0';
+  const ct = getChartTheme(store.state.isDark);
+  const axisColor = ct.axisColor;
+  const splitColor = ct.splitColor;
 
   const factor = ipUnit.value === 'MB/s' ? 8e6 : ipUnit.value === 'Gbps' ? 1e9 : ipUnit.value === 'bps' ? 1 : 1e6;
   const conv = (bps) => Number(((Number(bps) || 0) / factor).toFixed(3));
@@ -1042,7 +1041,13 @@ function renderIpChart() {
   ipChart.setOption(
     {
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis', valueFormatter: (v) => `${v} ${ipUnit.value}` },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: ct.tooltipBg,
+        borderColor: ct.tooltipBorder,
+        textStyle: { color: ct.tooltipText },
+        valueFormatter: (v) => `${v} ${ipUnit.value}`
+      },
       legend: { data: ['下行入向 (Rx)', '上行出向 (Tx)'], textStyle: { color: axisColor }, top: 0 },
       grid: { left: 16, right: 24, top: 34, bottom: 26, containLabel: true },
       xAxis: { type: 'category', data: pts.map((p) => formatTimeLabel(p.timestamp, spanSec)), axisLabel: { color: axisColor } },
@@ -1070,6 +1075,10 @@ watch(
   },
   { immediate: true }
 );
+
+watch(() => store.state.isDark, () => {
+  if (ipProfile.value) renderIpChart();
+});
 
 watch(() => store.state.refreshTick, () => {
   if (subTab.value === 'events') fetchAlertSummary();

@@ -9,14 +9,15 @@
 
     <div class="d-flex align-items-center gap-2 flex-wrap">
       <!-- Quick IP Trace Jump -->
-      <div class="input-group input-group-sm" style="width: 220px;">
-        <span class="input-group-text" style="background: var(--input-bg); border-color: var(--input-border); color: var(--text-muted);">
+      <div class="input-group input-group-sm header-ip-group" style="width: 240px;">
+        <span class="input-group-text">
           <i class="fas fa-search-location"></i>
         </span>
         <input
           v-model="store.state.quickHeaderIp"
           type="text"
-          class="form-control font-monospace"
+          class="form-control font-monospace header-ip-input"
+          aria-label="IP 地址追踪栏"
           placeholder="输入 IP 一键追踪详情..."
           @keyup.enter="store.jumpToIpInspector(store.state.quickHeaderIp)"
         />
@@ -27,7 +28,7 @@
 
       <!-- Auto Refresh Duty Toggle (Phase 2.4) -->
       <div class="input-group input-group-sm" style="width: auto;" title="值守自动轮询刷新间隔">
-        <span class="input-group-text" style="background: var(--input-bg); border-color: var(--input-border); color: var(--text-muted);">
+        <span class="input-group-text">
           <i class="fas fa-clock" :class="{ 'text-success': store.state.autoRefreshSec > 0 }"></i>
         </span>
         <select
@@ -59,13 +60,13 @@
           <span class="fw-bold">{{ store.state.currentUser?.display_name || store.state.currentUser?.username || '用户' }}</span>
           <span class="badge" :class="roleBadgeClass">{{ store.userRoleLabel.value }}</span>
         </button>
-        <ul class="dropdown-menu dropdown-menu-end shadow-lg" style="background: var(--bg-card); border-color: var(--border-color); font-size: 0.85rem;">
+        <ul class="dropdown-menu dropdown-menu-end shadow-lg" style="font-size: 0.85rem;">
           <li class="px-3 py-2 border-bottom" :style="{ borderColor: 'var(--border-color)' }">
             <div class="small fw-bold" style="color: var(--text-main);">账号: {{ store.state.currentUser?.username }}</div>
             <div class="small text-muted-custom">认证源: {{ store.state.currentUser?.auth_type === 'ldap' ? '企业 AD/LDAP' : '本地数据库' }}</div>
           </li>
           <li v-if="store.state.currentUser?.auth_type !== 'ldap'">
-            <button class="dropdown-item py-2" style="color: var(--text-main);" @click="store.state.showChangePwdModal = true">
+            <button class="dropdown-item py-2" @click="store.state.showChangePwdModal = true">
               <i class="fas fa-key me-2 text-warning"></i>修改登录密码
             </button>
           </li>

@@ -1,41 +1,61 @@
 :root {
+  color-scheme: dark;
   --bg-body: #0f172a;
-  --bg-sidebar: #111827;
-  --bg-card: #1e293b;
-  --bg-header: rgba(15, 23, 42, 0.92);
-  --border-color: #334155;
-  --text-main: #f8fafc;
-  --text-muted: #94a3b8;
+  --bg-sidebar: #131c2e;
+  --bg-card: #1a2438;
+  --bg-elevated: #22304a;
+  --bg-header: rgba(19, 28, 46, 0.94);
+  --border-color: #3a4a63;
+  --text-main: #e6edf6;
+  --text-muted: #a6b4c8;
+  --placeholder-color: #9db0c7;
   --accent-blue: #38bdf8;
-  --accent-green: #10b981;
-  --accent-amber: #f59e0b;
-  --accent-rose: #f43f5e;
-  --hover-bg: rgba(56, 189, 248, 0.08);
-  --nav-active-bg: rgba(56, 189, 248, 0.14);
-  --input-bg: #0f172a;
-  --input-border: #475569;
-  --input-color: #f8fafc;
-  --card-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --accent-green: #22c55e;
+  --accent-amber: #fbbf24;
+  --accent-rose: #fb7185;
+  --hover-bg: rgba(56, 189, 248, 0.12);
+  --nav-active-bg: rgba(56, 189, 248, 0.18);
+  --input-bg: #131d31;
+  --input-border: #64748b;
+  --input-border-strong: #7085a1;
+  --input-color: #f1f5f9;
+  --card-shadow: 0 4px 14px rgba(2, 6, 23, 0.38);
+  --backdrop-bg: rgba(7, 12, 24, 0.68);
+  --bs-body-bg: var(--bg-body);
+  --bs-body-color: var(--text-main);
+  --bs-border-color: var(--border-color);
+  --bs-secondary-color: var(--text-muted);
+  --bs-tertiary-bg: var(--bg-elevated);
 }
 
 body.theme-light {
-  --bg-body: #f1f5f9;
-  --bg-sidebar: #ffffff;
-  --bg-card: #ffffff;
-  --bg-header: rgba(255, 255, 255, 0.94);
-  --border-color: #cbd5e1;
-  --text-main: #0f172a;
-  --text-muted: #475569;
+  color-scheme: light;
+  --bg-body: #e9eef5;
+  --bg-sidebar: #f6f8fb;
+  --bg-card: #f9fbfd;
+  --bg-elevated: #eff3f8;
+  --bg-header: rgba(246, 248, 251, 0.94);
+  --border-color: #c7d2e0;
+  --text-main: #182235;
+  --text-muted: #4b5a70;
+  --placeholder-color: #64748b;
   --accent-blue: #0284c7;
   --accent-green: #059669;
   --accent-amber: #d97706;
   --accent-rose: #e11d48;
   --hover-bg: rgba(2, 132, 199, 0.08);
-  --nav-active-bg: rgba(2, 132, 199, 0.12);
-  --input-bg: #f8fafc;
-  --input-border: #94a3b8;
-  --input-color: #0f172a;
-  --card-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+  --nav-active-bg: rgba(2, 132, 199, 0.13);
+  --input-bg: #fcfdff;
+  --input-border: #8da0b8;
+  --input-border-strong: #788ea9;
+  --input-color: #182235;
+  --card-shadow: 0 2px 10px rgba(24, 34, 53, 0.06);
+  --backdrop-bg: rgba(24, 34, 53, 0.45);
+  --bs-body-bg: var(--bg-body);
+  --bs-body-color: var(--text-main);
+  --bs-border-color: var(--border-color);
+  --bs-secondary-color: var(--text-muted);
+  --bs-tertiary-bg: var(--bg-elevated);
 }
 
 * {
@@ -182,6 +202,7 @@ body {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
+  transition: background-color 0.25s ease, border-color 0.22s ease;
 }
 
 .content-body {
@@ -245,18 +266,130 @@ body {
   border: 1px solid var(--input-border);
   color: var(--input-color);
   font-size: 0.85rem;
+  transition: background-color 0.25s ease, border-color 0.22s ease, color 0.22s ease, box-shadow 0.2s ease;
 }
 
 .form-control:focus, .form-select:focus {
   background-color: var(--input-bg);
   border-color: var(--accent-blue);
   color: var(--input-color);
-  box-shadow: 0 0 0 0.2rem rgba(56, 189, 248, 0.2);
+  box-shadow: 0 0 0 0.2rem rgba(56, 189, 248, 0.24);
+}
+
+.form-control:disabled, .form-select:disabled, .form-control[readonly] {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-color);
+  color: var(--text-muted);
+  opacity: 0.85;
 }
 
 .form-control::placeholder {
+  color: var(--placeholder-color);
+  opacity: 0.92;
+}
+
+.form-select option {
+  background-color: var(--bg-card);
+  color: var(--text-main);
+}
+
+.input-group-text {
+  background-color: var(--bg-elevated);
+  border-color: var(--input-border);
   color: var(--text-muted);
-  opacity: 0.72;
+  transition: background-color 0.25s ease, border-color 0.22s ease, color 0.22s ease;
+}
+
+/* Enhanced contrast for top-header quick IP address/search bar (especially in night mode) */
+.header-ip-group .input-group-text,
+.header-ip-group .header-ip-input,
+.header-ip-group .btn {
+  border-color: var(--input-border-strong);
+}
+
+.header-ip-group .header-ip-input {
+  background-color: var(--input-bg);
+  color: var(--input-color);
+  font-weight: 500;
+}
+
+.header-ip-group .header-ip-input::placeholder {
+  color: var(--placeholder-color);
+  opacity: 0.96;
+}
+
+.header-ip-group .header-ip-input:focus {
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 0.22rem rgba(56, 189, 248, 0.28);
+}
+
+.dropdown-menu {
+  background-color: var(--bg-card);
+  border-color: var(--border-color);
+  color: var(--text-main);
+  box-shadow: var(--card-shadow);
+  transition: background-color 0.25s ease, border-color 0.22s ease;
+}
+
+.dropdown-item {
+  color: var(--text-main);
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.dropdown-item:hover, .dropdown-item:focus {
+  background-color: var(--hover-bg);
+  color: var(--text-main);
+}
+
+.list-group-item {
+  background-color: var(--bg-card);
+  border-color: var(--border-color);
+  color: var(--text-main);
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.list-group-item-action:hover, .list-group-item-action:focus {
+  background-color: var(--hover-bg);
+  color: var(--text-main);
+}
+
+.btn-outline-secondary {
+  color: var(--text-main);
+  border-color: var(--input-border);
+}
+
+.btn-outline-secondary:hover, .btn-outline-secondary:focus {
+  background-color: var(--bg-elevated);
+  border-color: var(--accent-blue);
+  color: var(--text-main);
+}
+
+.page-link {
+  background-color: var(--bg-card);
+  border-color: var(--border-color);
+  color: var(--text-main);
+}
+
+.page-link:hover {
+  background-color: var(--hover-bg);
+  border-color: var(--accent-blue);
+  color: var(--text-main);
+}
+
+.modal-content {
+  background-color: var(--bg-card);
+  border-color: var(--border-color);
+  color: var(--text-main);
+}
+
+.form-check-input {
+  border-color: var(--input-border);
+  background-color: var(--input-bg);
+}
+
+.form-check-input:checked {
+  background-color: var(--accent-blue);
+  border-color: var(--accent-blue);
 }
 
 .btn-group-xs > .btn, .btn-xs {
@@ -296,11 +429,13 @@ body {
   position: fixed;
   inset: 0;
   z-index: 1060;
-  background: rgba(0, 0, 0, 0.65);
+  background: var(--backdrop-bg);
+  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 1rem;
+  transition: background-color 0.22s ease;
 }
 
 .modal-panel-custom {
@@ -310,8 +445,9 @@ body {
   background-color: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: 12px;
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 18px 40px rgba(2, 6, 23, 0.42);
   color: var(--text-main);
+  transition: background-color 0.25s ease, border-color 0.22s ease, color 0.22s ease;
 }
 
 .badge-dim {

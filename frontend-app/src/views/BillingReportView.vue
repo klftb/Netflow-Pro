@@ -200,7 +200,7 @@
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import * as echarts from 'echarts';
-import { apiJson, apiDownload } from '../utils/api';
+import { apiJson, apiDownload, getChartTheme } from '../utils/api';
 import { useAppStore } from '../store/useAppStore';
 
 const store = useAppStore();
@@ -302,9 +302,9 @@ function renderChart() {
   if (!chartEl.value || !report.value) return;
   if (!chartInst) chartInst = echarts.init(chartEl.value);
   const rows = (report.value.rows || []).slice(0, 15);
-  const dark = store.state.isDark;
-  const axisColor = dark ? '#94a3b8' : '#475569';
-  const splitColor = dark ? '#334155' : '#e2e8f0';
+  const ct = getChartTheme(store.state.isDark);
+  const axisColor = ct.axisColor;
+  const splitColor = ct.splitColor;
 
   if (!rows.length) {
     chartInst.clear();
@@ -314,7 +314,13 @@ function renderChart() {
   chartInst.setOption(
     {
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        backgroundColor: ct.tooltipBg,
+        borderColor: ct.tooltipBorder,
+        textStyle: { color: ct.tooltipText }
+      },
       legend: { data: ['95 计费峰值 (Mbps)', '平均速率 (Mbps)', '瞬时最高峰值 (Mbps)'], textStyle: { color: axisColor }, top: 0 },
       grid: { left: 16, right: 24, top: 38, bottom: 42, containLabel: true },
       xAxis: {

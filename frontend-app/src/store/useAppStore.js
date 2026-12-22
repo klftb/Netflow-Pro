@@ -78,7 +78,10 @@ export const dynamicAppOptions = computed(() => {
 
 export function applyThemeClass() {
   if (typeof document !== 'undefined') {
+    const mode = state.isDark ? 'dark' : 'light';
     document.body.classList.toggle('theme-light', !state.isDark);
+    document.documentElement.setAttribute('data-bs-theme', mode);
+    document.documentElement.style.colorScheme = mode;
   }
 }
 

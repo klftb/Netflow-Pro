@@ -96,6 +96,29 @@ export function formatBytes(bytes) {
   return `${(b / Math.pow(k, i)).toFixed(2)} ${sizes[i]}`;
 }
 
+export function getChartTheme(isDark) {
+  if (isDark) {
+    return {
+      axisColor: '#a6b4c8',
+      splitColor: '#33445e',
+      labelColor: '#e6edf6',
+      emptyColor: '#94a3b8',
+      tooltipBg: 'rgba(22, 33, 52, 0.96)',
+      tooltipBorder: '#64748b',
+      tooltipText: '#f1f5f9'
+    };
+  }
+  return {
+    axisColor: '#475569',
+    splitColor: '#d4dce7',
+    labelColor: '#182235',
+    emptyColor: '#64748b',
+    tooltipBg: 'rgba(249, 251, 253, 0.98)',
+    tooltipBorder: '#b8c5d6',
+    tooltipText: '#182235'
+  };
+}
+
 export function formatTimeLabel(ts, spanSeconds = 86400) {
   if (!ts) return '';
   const str = String(ts).replace('T', ' ').substring(0, 19);

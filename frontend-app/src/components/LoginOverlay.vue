@@ -2,9 +2,11 @@
   <div class="login-overlay">
     <div class="login-card">
       <div class="text-center mb-4">
-        <div class="d-inline-flex align-items-center justify-content-center rounded-circle mb-3"
-             style="width: 56px; height: 56px; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.35);">
-          <i class="fas fa-satellite-dish fa-lg text-info"></i>
+        <div
+          class="d-inline-flex align-items-center justify-content-center mb-3"
+          style="width: 68px; height: 68px; border-radius: 16px; background: #ffffff; padding: 10px; box-shadow: 0 6px 18px rgba(15, 23, 42, 0.16); border: 1px solid rgba(15, 23, 42, 0.08);"
+        >
+          <img :src="logoMarkUrl" alt="NetFlow Pro" style="width: 100%; height: 100%; object-fit: contain; display: block;" />
         </div>
         <h4 class="fw-bold mb-1" style="color: var(--text-main);">NetFlow Pro 监控中心</h4>
         <div class="small text-muted-custom">企业级全维网络流分析与 95 计费治理平台</div>
@@ -56,6 +58,7 @@
 import { ref } from 'vue';
 import { apiJson } from '../utils/api';
 import { useAppStore } from '../store/useAppStore';
+import logoMarkUrl from '../assets/logo-mark.png';
 
 const store = useAppStore();
 const username = ref('');

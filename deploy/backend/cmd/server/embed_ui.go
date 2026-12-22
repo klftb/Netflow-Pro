@@ -31,6 +31,27 @@ func registerEmbeddedFrontend(r *gin.Engine) error {
 	r.GET("/", serveIndex)
 	r.HEAD("/", serveIndex)
 
+	// Serve root favicon assets from embedded dist
+	rootFiles := []struct {
+		route string
+		file  string
+		mime  string
+	}{
+		{"/favicon.png", "favicon.png", "image/png"},
+		{"/favicon.ico", "favicon.ico", "image/x-icon"},
+	}
+	for _, rf := range rootFiles {
+		rf := rf
+		if data, readErr := fs.ReadFile(distFS, rf.file); readErr == nil {
+			handler := func(c *gin.Context) {
+				c.Header("Cache-Control", "public, max-age=86400")
+				c.Data(http.StatusOK, rf.mime, data)
+			}
+			r.GET(rf.route, handler)
+			r.HEAD(rf.route, handler)
+		}
+	}
+
 	assetsFS, err := fs.Sub(distFS, "assets")
 	if err == nil {
 		fileServer := http.StripPrefix("/assets/", http.FileServer(http.FS(assetsFS)))

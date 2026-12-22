@@ -199,7 +199,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import * as echarts from 'echarts';
-import { apiJson, formatBps, formatBytes, formatLocalDateTimeStr, formatTimeLabel, resolveTimeWindow } from '../utils/api';
+import { apiJson, formatBps, formatBytes, formatLocalDateTimeStr, formatTimeLabel, getChartTheme, resolveTimeWindow } from '../utils/api';
 import { useAppStore } from '../store/useAppStore';
 
 const store = useAppStore();
@@ -497,9 +497,9 @@ function renderTrendChart() {
   }
 
   const pts = trendPoints.value || [];
-  const dark = store.state.isDark;
-  const axisColor = dark ? '#94a3b8' : '#475569';
-  const splitColor = dark ? '#334155' : '#e2e8f0';
+  const ct = getChartTheme(store.state.isDark);
+  const axisColor = ct.axisColor;
+  const splitColor = ct.splitColor;
 
   let spanSec = 86400;
   if (pts.length >= 2) {
@@ -568,6 +568,9 @@ function renderTrendChart() {
       backgroundColor: 'transparent',
       tooltip: {
         trigger: 'axis',
+        backgroundColor: ct.tooltipBg,
+        borderColor: ct.tooltipBorder,
+        textStyle: { color: ct.tooltipText },
         valueFormatter: (val) => formatBps(val)
       },
       toolbox: { show: false },
@@ -610,7 +613,7 @@ function renderTrendChart() {
 function renderSankeyChart(nodes, links) {
   if (!sankeyChartEl.value || sankeyChartEl.value.clientWidth < 30) return;
   if (!sankeyChart) sankeyChart = echarts.init(sankeyChartEl.value);
-  const dark = store.state.isDark;
+  const ct = getChartTheme(store.state.isDark);
   if (!nodes.length || !links.length) {
     sankeyChart.clear();
     sankeyChart.setOption({
@@ -618,7 +621,7 @@ function renderSankeyChart(nodes, links) {
         text: '当前时段暂无可用流向拓扑数据',
         left: 'center',
         top: 'middle',
-        textStyle: { color: dark ? '#64748b' : '#94a3b8', fontSize: 14 }
+        textStyle: { color: ct.emptyColor, fontSize: 14 }
       }
     });
     return;
@@ -630,6 +633,9 @@ function renderSankeyChart(nodes, links) {
       tooltip: {
         trigger: 'item',
         triggerOn: 'mousemove',
+        backgroundColor: ct.tooltipBg,
+        borderColor: ct.tooltipBorder,
+        textStyle: { color: ct.tooltipText },
         formatter: (p) => {
           if (p.dataType === 'edge') {
             return `${p.data.source} → ${p.data.target}<br/>总流量: <b>${formatBytes(p.data.value)}</b>`;
@@ -644,7 +650,7 @@ function renderSankeyChart(nodes, links) {
           emphasis: { focus: 'adjacency' },
           data: nodes,
           links: links,
-          label: { color: dark ? '#e2e8f0' : '#1e293b', fontSize: 11 },
+          label: { color: ct.labelColor, fontSize: 11 },
           lineStyle: { color: 'gradient', curveness: 0.45, opacity: 0.45 }
         }
       ]

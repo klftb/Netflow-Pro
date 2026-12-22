@@ -1,7 +1,12 @@
 <template>
   <aside class="app-sidebar" :class="{ collapsed: store.state.sidebarCollapsed }">
     <div class="sidebar-brand">
-      <i class="fas fa-network-wired text-info fs-4 flex-shrink-0"></i>
+      <div
+        class="d-inline-flex align-items-center justify-content-center flex-shrink-0"
+        style="width: 34px; height: 34px; border-radius: 9px; background: #ffffff; padding: 4px; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14); border: 1px solid rgba(15, 23, 42, 0.08);"
+      >
+        <img :src="logoMarkUrl" alt="NetFlow Pro" style="width: 100%; height: 100%; object-fit: contain; display: block;" />
+      </div>
       <div class="sidebar-text" v-show="!store.state.sidebarCollapsed">
         <div class="fw-bold" style="color: var(--text-main); font-size: 1rem;">NetFlow Pro</div>
         <div style="font-size: 0.72rem; color: var(--text-muted);">Enterprise v2.1</div>
@@ -75,6 +80,7 @@
 <script setup>
 import { computed } from 'vue';
 import { useAppStore } from '../store/useAppStore';
+import logoMarkUrl from '../assets/logo-mark.png';
 
 const store = useAppStore();
 const deviceCount = computed(() => (store.state.deviceOverviewList || []).length || (store.state.exporterList || []).length);
