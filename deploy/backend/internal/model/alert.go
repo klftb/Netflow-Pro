@@ -70,16 +70,23 @@ type PortScanSourceHit struct {
 	Targets      []PortScanTarget
 }
 
+// SubnetHit summarizes how many unique targets were hit inside one /24 subnet.
+type SubnetHit struct {
+	Subnet    string `json:"subnet"`
+	HostCount uint64 `json:"host_count"`
+}
+
 // HostSweepHit represents one source scanning the same high-risk TCP port across many hosts.
 type HostSweepHit struct {
-	SrcIP       string
-	Proto       uint8
-	DstPort     uint16
-	TargetCount uint64
-	FlowCount   uint64
-	TotalBytes  uint64
-	ExporterIP  string
-	Targets     []PortScanTarget
+	SrcIP         string
+	Proto         uint8
+	DstPort       uint16
+	TargetCount   uint64
+	FlowCount     uint64
+	TotalBytes    uint64
+	ExporterIP    string
+	Targets       []PortScanTarget
+	TargetSubnets []SubnetHit
 }
 
 // ExposureHit represents an internal host/port accepting bidirectional traffic from external IPs.

@@ -165,8 +165,12 @@ export function jumpToIpInspector(ip, opts = {}) {
   switchNav('alerts');
 }
 
-export function jumpToTrafficAnalysis(exporterIp, ifIndex = 0) {
-  state.pendingAnalysisTarget = { exporterIp: exporterIp || '', ifIndex: Number(ifIndex) || 0 };
+export function jumpToTrafficAnalysis(exporterIp, ifIndex = 0, extra = null) {
+  state.pendingAnalysisTarget = {
+    exporterIp: exporterIp || '',
+    ifIndex: Number(ifIndex) || 0,
+    ...(extra && typeof extra === 'object' ? extra : {})
+  };
   switchNav('traffic_analysis');
 }
 

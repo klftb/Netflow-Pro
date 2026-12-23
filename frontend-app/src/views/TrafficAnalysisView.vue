@@ -388,6 +388,11 @@ watch(
       filters.value.exporter_ip = val.exporterIp || '';
       await onDeviceChange();
       filters.value.if_index = val.ifIndex || 0;
+      if (val.srcIp !== undefined) filters.value.src_ip = val.srcIp || '';
+      if (val.dstIp !== undefined) filters.value.dst_ip = val.dstIp || '';
+      if (val.port !== undefined) filters.value.port = Number(val.port) || 0;
+      if (val.proto !== undefined) filters.value.proto = String(val.proto || '').toLowerCase();
+      if (val.timePreset) timePreset.value = val.timePreset;
       store.state.pendingAnalysisTarget = null;
       search(1);
     }

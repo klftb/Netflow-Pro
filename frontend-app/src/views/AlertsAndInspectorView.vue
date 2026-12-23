@@ -105,10 +105,26 @@
                 <div class="small fw-bold" :class="ev.metrics?.scan_scope === 'external' ? 'text-danger' : 'text-warning'">
                   <i class="fas fa-bullseye me-1"></i>
                   {{ ev.type === 'HOST_SWEEP_SCAN' ? '水平扫描命中的目标主机与高危端口：' : (ev.metrics?.scan_scope === 'external' ? '外部攻击源扫描的目标地址与端口：' : '内部扫描源探测的目标地址与端口：') }}
+                  <span v-if="Number(ev.metrics?.target_count) > ev.metrics.scan_targets.length" class="fw-normal text-muted-custom ms-1">
+                    （已抽样 {{ ev.metrics.scan_targets.length }} / 共 {{ ev.metrics.target_count }} 台）
+                  </span>
                 </div>
-                <button v-if="ev.source" type="button" class="btn btn-xs btn-outline-danger font-monospace" @click="traceIP(ev.source)">
-                  <i class="fas fa-search me-1"></i>排查扫描源 {{ ev.source }}
-                </button>
+                <div class="d-flex flex-wrap gap-1">
+                  <button v-if="ev.source" type="button" class="btn btn-xs btn-outline-primary font-monospace" @click="viewScanSessions(ev)">
+                    <i class="fas fa-table me-1"></i>查看全部目标会话
+                  </button>
+                  <button v-if="ev.source" type="button" class="btn btn-xs btn-outline-danger font-monospace" @click="traceIP(ev.source)">
+                    <i class="fas fa-search me-1"></i>排查扫描源 {{ ev.source }}
+                  </button>
+                </div>
+              </div>
+              <div v-if="ev.metrics?.target_subnets?.length > 0" class="d-flex flex-wrap align-items-center gap-1 mb-2">
+                <span class="small text-muted-custom me-1">涉及 /24 网段分布：</span>
+                <span
+                  v-for="sub in ev.metrics.target_subnets"
+                  :key="sub.subnet"
+                  class="badge bg-primary-subtle text-primary font-monospace"
+                >{{ sub.subnet }} · {{ sub.host_count }} 台</span>
               </div>
               <div class="table-responsive rounded" style="border: 1px solid var(--border-color);">
                 <table class="table table-sm table-custom mb-0">
@@ -761,6 +777,24 @@ async function loadRulesAndNotify() {
   } catch {
     // ignore
   }
+}
+
+function viewScanSessions(ev) {
+  let port = Number(ev?.metrics?.dst_port) || 0;
+  let proto = String(ev?.metrics?.proto || '').toLowerCase();
+  const label = String(ev?.metrics?.port_label || '');
+  if (!port && label.includes('/')) {
+    const [pName, pNum] = label.split('/');
+    if (!proto) proto = pName.toLowerCase();
+    port = Number(pNum) || 0;
+  }
+  store.jumpToTrafficAnalysis(ev?.exporter_ip || '', 0, {
+    srcIp: String(ev?.source || '').trim(),
+    dstIp: '',
+    port,
+    proto: ['tcp', 'udp', 'icmp'].includes(proto) ? proto : '',
+    timePreset: '1h'
+  });
 }
 
 function canWhitelistAlert(ev) {

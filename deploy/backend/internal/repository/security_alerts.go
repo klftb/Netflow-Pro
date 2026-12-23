@@ -40,7 +40,7 @@ func (r *ClickHouseRepo) QueryHostSweepSources(ctx context.Context, minTargets u
 			count() AS fl,
 			sum(bytes) AS bytes_sum,
 			any(exporter_ip) AS exp_ip,
-			groupUniqArray(10)(dst_ip) AS sample_targets
+			groupUniqArray(15)(dst_ip) AS sample_targets
 		FROM ntopng.flows_raw
 		WHERE %s
 		GROUP BY src_ip, dst_port
@@ -78,7 +78,72 @@ func (r *ClickHouseRepo) QueryHostSweepSources(ctx context.Context, minTargets u
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+
+	if len(hits) > 0 {
+		subMap := r.fetchHostSweepSubnets(ctx, hits)
+		for i := range hits {
+			key := fmt.Sprintf("%s|%d", hits[i].SrcIP, hits[i].DstPort)
+			if subs := subMap[key]; len(subs) > 0 {
+				hits[i].TargetSubnets = subs
+			}
+		}
+	}
 	return hits, nil
+}
+
+func (r *ClickHouseRepo) fetchHostSweepSubnets(ctx context.Context, hits []model.HostSweepHit) map[string][]model.SubnetHit {
+	out := make(map[string][]model.SubnetHit, len(hits))
+	var tuples []string
+	var args []interface{}
+	for _, h := range hits {
+		cleanIP, _, err := ValidateIPOrCIDR(h.SrcIP, false)
+		if err != nil || cleanIP == "" {
+			continue
+		}
+		tuples = append(tuples, "(?, ?)")
+		args = append(args, cleanIP, h.DstPort)
+	}
+	if len(tuples) == 0 {
+		return out
+	}
+	q := fmt.Sprintf(`
+		SELECT
+			src_ip,
+			dst_port,
+			extract(dst_ip, '^([0-9]+\\.[0-9]+\\.[0-9]+)\\.') AS slash24,
+			uniqExact(dst_ip) AS host_cnt
+		FROM ntopng.flows_raw
+		WHERE first_switched >= now() - INTERVAL 15 MINUTE
+		  AND proto = 6
+		  AND (src_ip, dst_port) IN (%s)
+		GROUP BY src_ip, dst_port, slash24
+		HAVING slash24 != ''
+		ORDER BY src_ip, dst_port, host_cnt DESC
+		SETTINGS max_threads = 4
+	`, strings.Join(tuples, ","))
+
+	rows, err := r.conn.Query(ctx, q, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var srcIP, prefix string
+		var dstPort uint16
+		var cnt uint64
+		if rows.Scan(&srcIP, &dstPort, &prefix, &cnt) != nil || prefix == "" {
+			continue
+		}
+		key := fmt.Sprintf("%s|%d", srcIP, dstPort)
+		if len(out[key]) >= 20 {
+			continue
+		}
+		out[key] = append(out[key], model.SubnetHit{
+			Subnet:    prefix + ".0/24",
+			HostCount: cnt,
+		})
+	}
+	return out
 }
 
 type exposureCandidate struct {

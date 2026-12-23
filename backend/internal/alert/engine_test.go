@@ -764,3 +764,31 @@ func TestRuleMatchesExporter_IncludeExcludeAndGroups(t *testing.T) {
 		t.Fatal("exclude groups must filter out matching types/locations")
 	}
 }
+
+func TestBuildHostSweepAlertEvent_TargetSubnets(t *testing.T) {
+	rule := model.AlertRule{ID: "builtin-host-sweep", Name: "水平扫描", RuleType: "HOST_SWEEP_SCAN"}
+	hit := model.HostSweepHit{
+		SrcIP:       "10.0.10.64",
+		Proto:       6,
+		DstPort:     22,
+		TargetCount: 254,
+		FlowCount:   257,
+		TotalBytes:  13728,
+		ExporterIP:  "198.51.100.1",
+		TargetSubnets: []model.SubnetHit{
+			{Subnet: "192.0.2.0/24", HostCount: 200},
+			{Subnet: "198.51.100.0/24", HostCount: 54},
+		},
+	}
+	ev := buildHostSweepAlertEvent(rule, hit, "k", SeverityCritical, 50, nil)
+	if !strings.Contains(ev.Description, "192.0.2.0/24 (200 台)") || !strings.Contains(ev.Description, "198.51.100.0/24 (54 台)") {
+		t.Fatalf("expected subnet breakdown in description, got: %s", ev.Description)
+	}
+	if ev.Metrics["dst_port"] != uint16(22) || ev.Metrics["proto"] != "tcp" {
+		t.Fatalf("expected proto/dst_port metrics, got: %#v", ev.Metrics)
+	}
+	subs, ok := ev.Metrics["target_subnets"].([]model.SubnetHit)
+	if !ok || len(subs) != 2 {
+		t.Fatalf("expected 2 target_subnets in metrics, got: %#v", ev.Metrics["target_subnets"])
+	}
+}

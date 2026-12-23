@@ -87,6 +87,20 @@ func buildHostSweepAlertEvent(rule model.AlertRule, h model.HostSweepHit, dedupK
 		}
 	}
 
+	if len(h.TargetSubnets) > 0 {
+		var parts []string
+		for i, s := range h.TargetSubnets {
+			if i >= 5 {
+				break
+			}
+			parts = append(parts, fmt.Sprintf("%s (%d 台)", s.Subnet, s.HostCount))
+		}
+		descLead += "；涉及网段: " + strings.Join(parts, ", ")
+		if len(h.TargetSubnets) > 5 {
+			descLead += fmt.Sprintf(" 等共 %d 个 /24 网段", len(h.TargetSubnets))
+		}
+	}
+
 	return model.AlertEvent{
 		DedupKey:       dedupKey,
 		RuleID:         rule.ID,
@@ -105,11 +119,14 @@ func buildHostSweepAlertEvent(rule model.AlertRule, h model.HostSweepHit, dedupK
 			"scan_scope":           scanScope,
 			"attacker_ip":          h.SrcIP,
 			"attacker_is_internal": isInternalSrc,
+			"proto":                "tcp",
+			"dst_port":             h.DstPort,
 			"port_label":           portLabel,
 			"target_count":         h.TargetCount,
 			"flow_count":           h.FlowCount,
 			"total_bytes":          h.TotalBytes,
 			"scan_targets":         targets,
+			"target_subnets":       h.TargetSubnets,
 		},
 	}
 }
