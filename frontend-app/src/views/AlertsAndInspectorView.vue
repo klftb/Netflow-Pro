@@ -9,17 +9,21 @@
         <button class="btn" :class="subTab === 'ip_inspector' ? 'btn-primary' : 'btn-outline-secondary'" @click="subTab = 'ip_inspector'">
           <i class="fas fa-search-location me-1"></i>内网 IP 流量排查 (Top Offender Trace)
         </button>
-        <button v-if="store.isAdmin.value" class="btn" :class="subTab === 'rules' ? 'btn-primary' : 'btn-outline-secondary'" @click="subTab = 'rules'; loadRulesAndNotify()">
-          <i class="fas fa-sliders-h me-1"></i>告警规则与 Webhook
+        <button v-if="store.isAdmin.value" class="btn" :class="subTab === 'rules' ? 'btn-primary' : 'btn-outline-secondary'" @click="subTab = 'rules'; editingRule = null; loadRulesAndNotify()">
+          <i class="fas fa-sliders-h me-1"></i>告警规则与通知策略
         </button>
-        <button class="btn" :class="subTab === 'email_center' ? 'btn-primary' : 'btn-outline-secondary'" @click="subTab = 'email_center'">
-          <i class="fas fa-envelope-open-text me-1"></i>邮件告警中心
+        <button class="btn" :class="subTab === 'email_center' ? 'btn-primary' : 'btn-outline-secondary'" @click="openEmailCenter('templates')">
+          <i class="fas fa-envelope-open-text me-1"></i>模板/人员组与邮件中心
         </button>
       </div>
     </div>
 
-    <!-- Email Alert Center (6 Dedicated Management Pages) -->
-    <EmailCenterView v-if="subTab === 'email_center'" />
+    <!-- Email Alert Center (Resources first, then SMTP / fallback / test / history) -->
+    <EmailCenterView
+      v-if="subTab === 'email_center'"
+      :initial-tab="emailCenterTab"
+      @go-rules="subTab = 'rules'; loadRulesAndNotify()"
+    />
 
     <!-- 1. Alerts Events -->
     <div v-else-if="subTab === 'events'" class="d-flex flex-column gap-3">
@@ -463,128 +467,100 @@
       </div>
     </div>
 
-    <!-- 3. Alert Rules & Webhook Settings (Admin only) -->
-    <div v-else-if="subTab === 'rules' && store.isAdmin.value" class="row g-3">
-      <div class="col-lg-8">
-        <div class="glass-card h-100">
-          <div class="d-flex justify-content-between align-items-center mb-3">
-            <h6 class="mb-0 fw-bold"><i class="fas fa-ruler-combined text-primary me-2"></i>自定义告警规则策略库</h6>
-            <button class="btn btn-sm btn-primary" @click="openNewRule"><i class="fas fa-plus me-1"></i>新建告警规则</button>
-          </div>
+    <!-- 3. Alert Rules & Notification Policies (Admin only) -->
+    <template v-else-if="subTab === 'rules' && store.isAdmin.value">
+      <!-- Dedicated Full-Width Rule Editor Page -->
+      <AlertRuleEditor
+        v-if="editingRule"
+        :rule="editingRule"
+        :email-groups="emailGroups"
+        :email-templates="emailTemplates"
+        :exporter-list="store.state.exporterList"
+        @cancel="editingRule = null"
+        @saved="onRuleSaved"
+        @open-email-center="openEmailCenter"
+      />
 
-          <!-- Rule Editor inline card -->
-          <div v-if="editingRule" class="p-3 mb-3 rounded" style="background: var(--bg-body); border: 1px solid var(--border-color);">
-            <div class="row g-2">
-              <div class="col-md-4">
-                <label class="form-label small fw-bold text-muted-custom">规则名称 *</label>
-                <input v-model.trim="editingRule.name" type="text" class="form-control form-control-sm" />
-              </div>
-              <div class="col-md-4">
-                <label class="form-label small fw-bold text-muted-custom">检测模型</label>
-                <select v-model="editingRule.rule_type" class="form-select form-select-sm" @change="onRuleTypeChange">
-                  <option value="BANDWIDTH_UTILIZATION">线路带宽利用率 (%)</option>
-                  <option value="TRAFFIC_SPIKE">基线突增倍率 (Multiplier)</option>
-                  <option value="PORT_SCAN_ATTACK">端口扫描横向探测 (Ports)</option>
-                  <option value="HOST_SWEEP_SCAN">水平扫主机 / 慢速横向扩散 (Hosts)</option>
-                  <option value="EXPOSURE_HIGH_RISK">违规公网暴露 / 双向高危建连 (Sources)</option>
-                  <option value="EXFILTRATION_UPLOAD">异常公网上传 / 静默外泄 (MB)</option>
-                  <option value="FLOOD_OR_TUNNEL">DDoS 洪泛 / 放大反射 & ICMP 隧道 (Pkts)</option>
-                  <option value="SYSTEM_DISK_USAGE">系统与 ClickHouse 磁盘水位 (%)</option>
-                  <option value="DEVICE_SILENCE">设备断流静默 (Minutes)</option>
-                </select>
-              </div>
-              <div class="col-md-4">
-                <label class="form-label small fw-bold text-muted-custom">限定设备 IP（空=全网）</label>
-                <input v-model.trim="editingRule.exporter_ip" type="text" class="form-control form-control-sm font-monospace" />
-              </div>
-              <div class="col-md-3">
-                <label class="form-label small fw-bold text-muted-custom">Warning 阈值</label>
-                <input v-model.number="editingRule.warning_threshold" type="number" step="0.1" class="form-control form-control-sm font-monospace" />
-              </div>
-              <div class="col-md-3">
-                <label class="form-label small fw-bold text-muted-custom">Critical 阈值</label>
-                <input v-model.number="editingRule.critical_threshold" type="number" step="0.1" class="form-control form-control-sm font-monospace" />
-              </div>
-              <div class="col-md-3">
-                <label class="form-label small fw-bold text-muted-custom">连续命中次数</label>
-                <input v-model.number="editingRule.duration_checks" type="number" min="1" class="form-control form-control-sm font-monospace" />
-              </div>
-              <div class="col-md-3">
-                <label class="form-label small fw-bold text-muted-custom">抑制冷却(分钟)</label>
-                <input v-model.number="editingRule.cooldown_minutes" type="number" min="1" class="form-control form-control-sm font-monospace" />
-              </div>
-              <div class="col-12">
-                <label class="form-label small fw-bold text-muted-custom">白名单 IP / CIDR（逗号分隔，排除监控机/备份机/合法服务）</label>
-                <input v-model.trim="editingRule.ignore_cidrs" type="text" class="form-control form-control-sm font-monospace" placeholder="例: 10.0.0.10,10.0.2.0/24" />
-              </div>
-              <div class="col-12 d-flex justify-content-between align-items-center flex-wrap gap-2 mt-2">
-                <div class="form-check form-switch mb-0">
-                  <input id="chkEditRuleEnabled" v-model="editingRule.enabled" class="form-check-input" type="checkbox" />
-                  <label class="form-check-label small" for="chkEditRuleEnabled">{{ editingRule.enabled ? '已启用' : '已关闭' }}</label>
-                </div>
-                <div class="d-flex gap-2">
-                  <button class="btn btn-sm btn-outline-secondary" @click="editingRule = null">取消</button>
-                  <button class="btn btn-sm btn-success" @click="saveRule">保存告警规则</button>
-                </div>
-              </div>
+      <!-- Rules List & Webhook Card -->
+      <div v-else class="row g-3">
+        <div class="col-lg-8">
+          <div class="glass-card h-100">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+              <h6 class="mb-0 fw-bold"><i class="fas fa-ruler-combined text-primary me-2"></i>自定义告警规则策略库</h6>
+              <button class="btn btn-sm btn-primary" @click="openNewRule"><i class="fas fa-plus me-1"></i>新建告警规则</button>
+            </div>
+
+            <div class="table-responsive">
+              <table class="table table-sm table-custom table-hover mb-0">
+                <thead>
+                  <tr>
+                    <th>规则名称</th>
+                    <th>告警阈值</th>
+                    <th>邮件条件 / 绑定路由</th>
+                    <th>状态</th>
+                    <th class="text-end">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="r in alertRules" :key="r.id" :class="{ 'opacity-75': !r.enabled }">
+                    <td style="cursor: pointer;" title="点击进入策略配置页面" @click="openEditRule(r)">
+                      <div class="fw-bold text-primary">{{ r.name }}</div>
+                      <div class="font-monospace small text-muted-custom">{{ r.rule_type }} · 冷却 {{ r.cooldown_minutes || 0 }} 分钟</div>
+                      <div v-if="r.rule_type !== 'SYSTEM_DISK_USAGE'" class="small text-muted-custom" style="font-size: 0.74rem;">
+                        范围: {{ formatRuleScope(r) }}
+                      </div>
+                    </td>
+                    <td class="font-monospace small text-nowrap">{{ r.warning_threshold }} / {{ r.critical_threshold }} {{ r.metric_unit }}</td>
+                    <td class="small">
+                      <span v-if="!r.email_enabled" class="badge bg-secondary-subtle text-secondary">邮件关闭</span>
+                      <div v-else class="d-flex flex-column gap-1">
+                        <div>
+                          <span class="badge bg-primary-subtle text-primary me-1">{{ r.email_severities || '继承全局级别' }}</span>
+                          <span v-if="r.email_notify_on_resolve === 'true'" class="badge bg-success-subtle text-success">含恢复</span>
+                          <span v-else-if="r.email_notify_on_resolve === 'false'" class="badge bg-secondary-subtle text-secondary">无恢复</span>
+                        </div>
+                        <div class="text-muted-custom" style="font-size: 0.74rem;">
+                          组: {{ formatRuleGroups(r.email_group_ids) }} · 模板: {{ formatRuleTemplate(r.email_template_id) }}
+                        </div>
+                      </div>
+                    </td>
+                    <td class="text-nowrap">
+                      <div class="form-check form-switch mb-0 d-inline-flex align-items-center gap-2">
+                        <input
+                          :id="`rule-switch-${r.id}`"
+                          class="form-check-input mt-0"
+                          type="checkbox"
+                          role="switch"
+                          style="cursor: pointer;"
+                          :checked="r.enabled"
+                          :disabled="togglingRuleId === r.id"
+                          @change="toggleRuleEnabled(r)"
+                        />
+                        <label :for="`rule-switch-${r.id}`" class="small fw-semibold mb-0 text-nowrap" :class="r.enabled ? 'text-success' : 'text-muted-custom'" style="cursor: pointer;">
+                          {{ r.enabled ? '开启' : '关闭' }}
+                        </label>
+                      </div>
+                    </td>
+                    <td class="text-end">
+                      <div class="d-flex justify-content-end gap-1">
+                        <button class="btn btn-xs btn-outline-secondary" title="进入策略配置页面" @click="openEditRule(r)"><i class="fas fa-edit"></i></button>
+                        <button
+                          class="btn btn-xs btn-outline-danger"
+                          :disabled="String(r.id || '').startsWith('builtin-')"
+                          :title="String(r.id || '').startsWith('builtin-') ? '内置规则请通过左侧开关关闭' : '删除规则'"
+                          @click="deleteRule(r.id)"
+                        ><i class="fas fa-trash-alt"></i></button>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
-
-          <div class="table-responsive">
-            <table class="table table-sm table-custom mb-0">
-              <thead>
-                <tr>
-                  <th>规则名称</th>
-                  <th>类型</th>
-                  <th>Warning / Critical</th>
-                  <th>冷却</th>
-                  <th>状态开关</th>
-                  <th class="text-end">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="r in alertRules" :key="r.id" :class="{ 'opacity-75': !r.enabled }">
-                  <td class="fw-bold">{{ r.name }}</td>
-                  <td class="font-monospace small">{{ r.rule_type }}</td>
-                  <td class="font-monospace small">{{ r.warning_threshold }} / {{ r.critical_threshold }} {{ r.metric_unit }}</td>
-                  <td class="font-monospace small">{{ r.cooldown_minutes || 0 }} 分钟</td>
-                  <td>
-                    <div class="form-check form-switch mb-0 d-inline-flex align-items-center gap-2">
-                      <input
-                        :id="`rule-switch-${r.id}`"
-                        class="form-check-input mt-0"
-                        type="checkbox"
-                        role="switch"
-                        style="cursor: pointer;"
-                        :checked="r.enabled"
-                        :disabled="togglingRuleId === r.id"
-                        @change="toggleRuleEnabled(r)"
-                      />
-                      <label :for="`rule-switch-${r.id}`" class="small fw-semibold mb-0" :class="r.enabled ? 'text-success' : 'text-muted-custom'" style="cursor: pointer;">
-                        {{ r.enabled ? '开启' : '关闭' }}
-                      </label>
-                    </div>
-                  </td>
-                  <td class="text-end">
-                    <div class="d-flex justify-content-end gap-1">
-                      <button class="btn btn-xs btn-outline-warning" title="编辑规则" @click="editingRule = { ...r }"><i class="fas fa-edit"></i></button>
-                      <button
-                        class="btn btn-xs btn-outline-danger"
-                        :disabled="String(r.id || '').startsWith('builtin-')"
-                        :title="String(r.id || '').startsWith('builtin-') ? '内置规则请通过左侧开关关闭' : '删除规则'"
-                        @click="deleteRule(r.id)"
-                      ><i class="fas fa-trash-alt"></i></button>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
         </div>
-      </div>
 
       <div class="col-lg-4">
-        <div class="glass-card h-100 d-flex flex-column gap-3">
+        <div class="glass-card d-flex flex-column gap-3">
           <div>
             <h6 class="fw-bold mb-2"><i class="fas fa-paper-plane text-info me-2"></i>多渠道告警通知集成</h6>
             <div class="form-check form-switch mb-2">
@@ -619,22 +595,31 @@
             </div>
           </div>
 
-          <!-- Email Alert Center Entry -->
+          <!-- Email Resources Quick Setup -->
           <div class="p-3 rounded d-flex flex-column gap-2" style="background: var(--bg-body); border: 1px solid var(--border-color);">
-            <div class="fw-bold small"><i class="fas fa-envelope-open-text text-warning me-1"></i>SMTP 邮件告警已独立升级为「邮件告警中心」</div>
-            <div class="small text-muted-custom">包含 6 个独立管理页面：SMTP 配置、触发级别条件、通知人员组、变量模板、测试发送验证、发送历史与告警静默。</div>
-            <button type="button" class="btn btn-sm btn-outline-warning" @click="subTab = 'email_center'">
-              <i class="fas fa-arrow-right me-1"></i>前往邮件告警中心
-            </button>
+            <div class="fw-bold small"><i class="fas fa-layer-group text-muted-custom me-1"></i>通知配置推荐步骤</div>
+            <div class="small text-muted-custom">1. 定义告警通知模板 → 2. 定义通知人员组 → 3. 在左侧策略中配置告警阈值与邮件发送条件。</div>
+            <div class="d-flex gap-2 flex-wrap">
+              <button type="button" class="btn btn-xs btn-outline-secondary" @click="openEmailCenter('templates')">
+                <i class="fas fa-file-code me-1"></i>1. 模板 ({{ emailTemplates.length }})
+              </button>
+              <button type="button" class="btn btn-xs btn-outline-secondary" @click="openEmailCenter('groups')">
+                <i class="fas fa-users me-1"></i>2. 人员组 ({{ emailGroups.length }})
+              </button>
+              <button type="button" class="btn btn-xs btn-outline-secondary" @click="openEmailCenter('smtp')">
+                <i class="fas fa-server me-1"></i>SMTP 配置
+              </button>
+            </div>
           </div>
 
-          <div class="d-flex gap-2 mt-auto">
-            <button class="btn btn-sm btn-outline-warning flex-grow-1" @click="testNotify"><i class="fas fa-vial me-1"></i>测试 Webhook</button>
-            <button class="btn btn-sm btn-primary flex-grow-1" @click="saveNotify"><i class="fas fa-save me-1"></i>保存 Webhook 设置</button>
-          </div>
+        <div class="d-flex gap-2 mt-auto">
+          <button class="btn btn-sm btn-outline-secondary flex-grow-1" @click="testNotify"><i class="fas fa-vial me-1"></i>测试 Webhook</button>
+          <button class="btn btn-sm btn-primary flex-grow-1" @click="saveNotify"><i class="fas fa-save me-1"></i>保存 Webhook 设置</button>
+        </div>
         </div>
       </div>
-    </div>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -644,17 +629,44 @@ import * as echarts from 'echarts';
 import { apiJson, apiDownload, formatBytes, formatRateValue, formatTimeLabel, getChartTheme, resolveTimeWindow } from '../utils/api';
 import { useAppStore } from '../store/useAppStore';
 import EmailCenterView from './EmailCenterView.vue';
+import AlertRuleEditor from '../components/alerts/AlertRuleEditor.vue';
 
 const store = useAppStore();
 const subTab = ref('events');
+const emailCenterTab = ref('templates');
 
 // Alerts state
 const statusFilter = ref('OPEN');
 const evaluating = ref(false);
 const alertData = ref({ total_active: 0, critical_count: 0, high_count: 0, acked_count: 0, resolved_count: 0, events: [] });
 const alertRules = ref([]);
+const emailGroups = ref([]);
+const emailTemplates = ref([]);
 const editingRule = ref(null);
 const togglingRuleId = ref('');
+
+function openEmailCenter(tab = 'templates') {
+  editingRule.value = null;
+  emailCenterTab.value = tab;
+  subTab.value = 'email_center';
+}
+
+function splitRuleCSV(raw) {
+  return String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function formatRuleGroups(raw) {
+  const ids = splitRuleCSV(raw);
+  if (!ids.length) return '继承全局组';
+  const map = new Map(emailGroups.value.map((g) => [g.id, g.name]));
+  return ids.map((id) => map.get(id) || id).join(', ');
+}
+
+function formatRuleTemplate(id) {
+  if (!id) return '默认模板';
+  const hit = emailTemplates.value.find((t) => t.id === id);
+  return hit ? hit.name : id;
+}
 const notifySettings = ref({
   enabled: false,
   channel: 'wecom',
@@ -736,29 +748,19 @@ async function updateAlertStatus(id, status) {
 
 async function loadRulesAndNotify() {
   try {
-    const [rRes, nRes] = await Promise.all([apiJson('/alerts/rules'), apiJson('/config/notify-settings')]);
+    const [rRes, nRes, gRes, tRes] = await Promise.all([
+      apiJson('/alerts/rules'),
+      apiJson('/config/notify-settings'),
+      apiJson('/email-center/groups').catch(() => ({ code: -1 })),
+      apiJson('/email-center/templates').catch(() => ({ code: -1 }))
+    ]);
     if (rRes.code === 0) alertRules.value = rRes.data || [];
     if (nRes.code === 0 && nRes.data) notifySettings.value = nRes.data;
+    if (gRes.code === 0) emailGroups.value = gRes.data || [];
+    if (tRes.code === 0) emailTemplates.value = tRes.data || [];
   } catch {
     // ignore
   }
-}
-
-function onRuleTypeChange() {
-  if (!editingRule.value) return;
-  const presets = {
-    BANDWIDTH_UTILIZATION: { metric_unit: 'percent', warning_threshold: 70, critical_threshold: 85, direction: 'max' },
-    TRAFFIC_SPIKE: { metric_unit: 'multiplier', warning_threshold: 3, critical_threshold: 5, direction: 'max' },
-    PORT_SCAN_ATTACK: { metric_unit: 'ports', warning_threshold: 100, critical_threshold: 250, direction: 'outbound' },
-    HOST_SWEEP_SCAN: { metric_unit: 'hosts', warning_threshold: 20, critical_threshold: 50, direction: 'outbound' },
-    EXPOSURE_HIGH_RISK: { metric_unit: 'sources', warning_threshold: 1, critical_threshold: 3, direction: 'inbound' },
-    EXFILTRATION_UPLOAD: { metric_unit: 'MB', warning_threshold: 1024, critical_threshold: 4096, direction: 'outbound' },
-    FLOOD_OR_TUNNEL: { metric_unit: 'pkts', warning_threshold: 5000, critical_threshold: 20000, direction: 'inbound' },
-    SYSTEM_DISK_USAGE: { metric_unit: 'percent', warning_threshold: 80, critical_threshold: 90, direction: 'all' },
-    DEVICE_SILENCE: { metric_unit: 'minutes', warning_threshold: 5, critical_threshold: 15, direction: 'all' }
-  };
-  const p = presets[editingRule.value.rule_type];
-  if (p) Object.assign(editingRule.value, p);
 }
 
 function canWhitelistAlert(ev) {
@@ -787,6 +789,29 @@ async function whitelistAlertSource(ev) {
   }
 }
 
+function formatGroupToken(token) {
+  const t = String(token || '').trim();
+  if (t.toLowerCase().startsWith('type:')) return `类型:${t.slice(5)}`;
+  if (t.toLowerCase().startsWith('location:')) return `站点:${t.slice(9)}`;
+  return t;
+}
+
+function formatRuleScope(r) {
+  const devNameMap = new Map((store.state.exporterList || []).map((d) => [d.exporter_ip, d.device_name || d.exporter_ip]));
+  const inc = [
+    ...splitRuleCSV(r.match_device_groups).map(formatGroupToken),
+    ...splitRuleCSV(r.exporter_ip).map((ip) => devNameMap.get(ip) || ip)
+  ];
+  const exc = [
+    ...splitRuleCSV(r.exclude_device_groups).map(formatGroupToken),
+    ...splitRuleCSV(r.exclude_exporter_ips).map((ip) => devNameMap.get(ip) || ip)
+  ];
+  const parts = [];
+  parts.push(inc.length ? `匹配 ${inc.join(', ')}` : '全网');
+  if (exc.length) parts.push(`排除 ${exc.join(', ')}`);
+  return parts.join(' · ');
+}
+
 function openNewRule() {
   editingRule.value = {
     id: '',
@@ -794,6 +819,9 @@ function openNewRule() {
     rule_type: 'BANDWIDTH_UTILIZATION',
     enabled: true,
     exporter_ip: '',
+    match_device_groups: '',
+    exclude_exporter_ips: '',
+    exclude_device_groups: '',
     if_index: 0,
     direction: 'max',
     metric_unit: 'percent',
@@ -804,27 +832,23 @@ function openNewRule() {
     cooldown_minutes: 15,
     ignore_cidrs: '',
     notify_enabled: true,
+    email_enabled: true,
+    email_severities: '',
+    email_notify_on_resolve: '',
+    email_group_ids: '',
+    email_template_id: '',
+    email_recovery_template_id: '',
     description: ''
   };
 }
 
-async function saveRule() {
-  if (!editingRule.value?.name) {
-    store.showToast('请输入规则名称', 'warning');
-    return;
-  }
-  try {
-    const res = await apiJson('/alerts/rules', { method: 'POST', body: JSON.stringify(editingRule.value) });
-    if (res.code === 0) {
-      editingRule.value = null;
-      store.showToast('告警规则保存成功', 'success');
-      loadRulesAndNotify();
-    } else {
-      store.showToast(res.message || '保存失败', 'danger');
-    }
-  } catch (e) {
-    store.showToast(`保存失败: ${e.message}`, 'danger');
-  }
+function openEditRule(r) {
+  editingRule.value = { ...r };
+}
+
+function onRuleSaved() {
+  editingRule.value = null;
+  loadRulesAndNotify();
 }
 
 async function toggleRuleEnabled(rule) {

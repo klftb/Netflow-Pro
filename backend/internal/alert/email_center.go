@@ -348,15 +348,130 @@ func (e *Engine) logEmailAttempt(item model.EmailSendLog) {
 	}
 }
 
+func splitRuleCSV(raw string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, p := range strings.Split(raw, ",") {
+		v := strings.TrimSpace(p)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// ShouldSendEmailForRule evaluates global kill-switch + per-strategy email sending conditions.
+// Rules without custom email fields inherit global default severities, recovery flag, and rule-type filter.
+func ShouldSendEmailForRule(rule *model.AlertRule, cond model.EmailConditions, ev model.AlertEvent, isRecovery bool) (bool, string) {
+	if !cond.Enabled {
+		return false, "全局邮件总开关未开启"
+	}
+	if rule != nil && !rule.EmailEnabled {
+		return false, "当前策略已关闭邮件通知"
+	}
+
+	notifyResolve := cond.NotifyOnResolve
+	if rule != nil {
+		switch strings.ToLower(strings.TrimSpace(rule.EmailNotifyOnResolve)) {
+		case "true":
+			notifyResolve = true
+		case "false":
+			notifyResolve = false
+		}
+	}
+	if isRecovery && !notifyResolve {
+		return false, "未启用恢复邮件通知"
+	}
+
+	allowedSevs := cond.Severities
+	hasCustomPolicy := false
+	if rule != nil {
+		if strings.TrimSpace(rule.EmailSeverities) != "" {
+			allowedSevs = splitRuleCSV(rule.EmailSeverities)
+			hasCustomPolicy = true
+		}
+		if strings.TrimSpace(rule.EmailGroupIDs) != "" ||
+			strings.TrimSpace(rule.EmailTemplateID) != "" ||
+			strings.TrimSpace(rule.EmailRecoveryTemplateID) != "" {
+			hasCustomPolicy = true
+		}
+	}
+	if len(allowedSevs) == 0 {
+		allowedSevs = []string{SeverityCritical}
+	}
+	if !containsFold(allowedSevs, ev.Severity) {
+		return false, fmt.Sprintf("级别 %s 未命中发送条件 (%s)", ev.Severity, strings.Join(allowedSevs, ","))
+	}
+	if !hasCustomPolicy && len(cond.RuleTypes) > 0 && !containsFold(cond.RuleTypes, ev.Type) {
+		return false, fmt.Sprintf("规则类型 %s 未命中全局过滤条件", ev.Type)
+	}
+	return true, ""
+}
+
+// ResolveEmailRecipientsForRule routes to groups explicitly bound on the strategy;
+// when no group is bound on the strategy, falls back to global enabled matching groups.
+func ResolveEmailRecipientsForRule(groups []model.EmailNotifyGroup, legacyTo string, ev model.AlertEvent, rule *model.AlertRule) ([]string, []string) {
+	if rule == nil || strings.TrimSpace(rule.EmailGroupIDs) == "" {
+		return ResolveEmailRecipients(groups, legacyTo, ev)
+	}
+	allowed := make(map[string]bool)
+	for _, id := range splitRuleCSV(rule.EmailGroupIDs) {
+		allowed[id] = true
+	}
+	seen := make(map[string]bool)
+	var recipients, groupNames []string
+	for _, g := range groups {
+		if !g.Enabled || !allowed[g.ID] {
+			continue
+		}
+		emails := SplitEmails(g.Recipients)
+		if len(emails) == 0 {
+			continue
+		}
+		for _, addr := range emails {
+			k := strings.ToLower(addr)
+			if !seen[k] {
+				seen[k] = true
+				recipients = append(recipients, addr)
+			}
+		}
+		groupNames = append(groupNames, g.Name)
+	}
+	return recipients, groupNames
+}
+
+// SelectEmailTemplateForRule prefers the template explicitly bound on the strategy,
+// falling back to the first enabled template for eventKind or the built-in default.
+func SelectEmailTemplateForRule(templates []model.EmailTemplate, eventKind string, rule *model.AlertRule) model.EmailTemplate {
+	if rule != nil {
+		preferredID := strings.TrimSpace(rule.EmailTemplateID)
+		if strings.EqualFold(eventKind, "RECOVERY") {
+			preferredID = strings.TrimSpace(rule.EmailRecoveryTemplateID)
+		}
+		if preferredID != "" {
+			for _, t := range templates {
+				if t.ID == preferredID && t.Enabled {
+					return t
+				}
+			}
+		}
+	}
+	return SelectEmailTemplate(templates, eventKind)
+}
+
 func (e *Engine) dispatchAlertChannels(ev model.AlertEvent, isRecovery bool) {
 	cfg, conds, groups, templates, silences := e.GetEmailCenterSnapshot()
+	rule := e.GetRuleSnapshot(ev.RuleID)
 	kind := "TRIGGER"
 	if isRecovery {
 		kind = "RECOVERY"
 	}
 
-	// 1. Webhook channel (unchanged behavior)
-	if cfg.Enabled && strings.TrimSpace(cfg.WebhookURL) != "" {
+	// 1. Webhook channel (respects rule NotifyEnabled & global NotifyOnResolve)
+	webhookAllowed := rule == nil || rule.NotifyEnabled
+	if cfg.Enabled && webhookAllowed && strings.TrimSpace(cfg.WebhookURL) != "" && (!isRecovery || cfg.NotifyOnResolve) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()
@@ -366,14 +481,11 @@ func (e *Engine) dispatchAlertChannels(ev model.AlertEvent, isRecovery bool) {
 		}()
 	}
 
-	// 2. Email Center channel (conditions + silence + groups + custom template + history log)
-	if !conds.Enabled || strings.TrimSpace(cfg.SMTPHost) == "" {
+	// 2. Email Center channel (global kill-switch + strategy-level condition/group/template + silence + history log)
+	if strings.TrimSpace(cfg.SMTPHost) == "" {
 		return
 	}
-	if isRecovery && !conds.NotifyOnResolve {
-		return
-	}
-	if !MatchEmailConditions(conds, ev) {
+	if ok, _ := ShouldSendEmailForRule(rule, conds, ev, isRecovery); !ok {
 		return
 	}
 	if sil := MatchAlertSilence(silences, ev, time.Now()); sil != nil {
@@ -391,7 +503,7 @@ func (e *Engine) dispatchAlertChannels(ev model.AlertEvent, isRecovery bool) {
 		return
 	}
 
-	recipients, grpNames := ResolveEmailRecipients(groups, cfg.EmailTo, ev)
+	recipients, grpNames := ResolveEmailRecipientsForRule(groups, cfg.EmailTo, ev, rule)
 	if len(recipients) == 0 {
 		e.logEmailAttempt(model.EmailSendLog{
 			EventID:   ev.ID,
@@ -401,12 +513,12 @@ func (e *Engine) dispatchAlertChannels(ev model.AlertEvent, isRecovery bool) {
 			EventKind: kind,
 			Subject:   ev.Title,
 			Status:    "SKIPPED",
-			ErrorMsg:  "无匹配的启用人员组或收件人邮箱",
+			ErrorMsg:  "策略绑定的通知人员组为空或均已停用",
 		})
 		return
 	}
 
-	tpl := SelectEmailTemplate(templates, kind)
+	tpl := SelectEmailTemplateForRule(templates, kind, rule)
 	subject, bodyHTML := RenderEmailTemplate(tpl, ev, isRecovery, cfg.PublicBaseURL)
 	rcptJoined := strings.Join(recipients, ", ")
 	grpJoined := strings.Join(grpNames, ", ")

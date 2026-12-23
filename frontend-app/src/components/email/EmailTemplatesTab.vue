@@ -2,7 +2,7 @@
   <div class="glass-card">
     <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
       <div>
-        <h6 class="fw-bold mb-1"><i class="fas fa-file-code text-info me-2"></i>4. 告警邮件模板（支持自定义标题与内容变量）</h6>
+        <h6 class="fw-bold mb-1"><i class="fas fa-file-code text-muted-custom me-2"></i>1. 告警通知模板（支持自定义标题与内容变量）</h6>
         <div class="small text-muted-custom">点击变量标签可直接插入光标位置；所有变量经安全转义渲染，防 XSS 注入。</div>
       </div>
       <button v-if="store.isAdmin.value" class="btn btn-sm btn-primary" @click="openNew">

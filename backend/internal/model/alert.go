@@ -6,8 +6,11 @@ type AlertRule struct {
 	Name              string  `json:"name"`
 	RuleType          string  `json:"rule_type"`          // BANDWIDTH_UTILIZATION, TRAFFIC_SPIKE, PORT_SCAN_ATTACK, DEVICE_SILENCE
 	Enabled           bool    `json:"enabled"`
-	ExporterIP        string  `json:"exporter_ip"`        // Empty = all exporters
-	IfIndex           uint32  `json:"if_index"`           // 0 = all monitored interfaces
+	ExporterIP              string  `json:"exporter_ip"`                        // Comma-separated included exporter IPs (empty = all)
+	MatchDeviceGroups       string  `json:"match_device_groups"`                // Comma-separated included device groups (type:X / location:Y)
+	ExcludeExporterIPs      string  `json:"exclude_exporter_ips"`               // Comma-separated excluded exporter IPs (exclude always wins)
+	ExcludeDeviceGroups     string  `json:"exclude_device_groups"`              // Comma-separated excluded device groups (type:X / location:Y)
+	IfIndex                 uint32  `json:"if_index"`                           // 0 = all monitored interfaces
 	Direction         string  `json:"direction"`          // max, inbound, outbound, total
 	MetricUnit        string  `json:"metric_unit"`        // percent, mbps, multiplier, ports, minutes
 	WarningThreshold  float64 `json:"warning_threshold"`  // Warning threshold
@@ -15,10 +18,16 @@ type AlertRule struct {
 	MinBaselineMbps   float64 `json:"min_baseline_mbps"`  // Floor filter to avoid low-rate false positives
 	DurationChecks    uint8   `json:"duration_checks"`    // Consecutive hits before triggering
 	CooldownMinutes   uint32  `json:"cooldown_minutes"`   // Notification cooldown interval
-	IgnoreCIDRs       string  `json:"ignore_cidrs"`       // Comma-separated allowlist CIDRs/IPs
-	NotifyEnabled     bool    `json:"notify_enabled"`     // Whether external webhook notification is enabled
-	Description       string  `json:"description"`
-	UpdatedAt         string  `json:"updated_at,omitempty"`
+	IgnoreCIDRs             string  `json:"ignore_cidrs"`                       // Comma-separated allowlist CIDRs/IPs
+	NotifyEnabled           bool    `json:"notify_enabled"`                     // Whether external webhook notification is enabled
+	EmailEnabled            bool    `json:"email_enabled"`                      // Whether SMTP email notification is enabled for this rule
+	EmailSeverities         string  `json:"email_severities"`                   // Comma-separated severities (e.g. CRITICAL,HIGH); empty = inherit global default
+	EmailNotifyOnResolve    string  `json:"email_notify_on_resolve"`            // "" = inherit global, "true" = send recovery, "false" = mute recovery
+	EmailGroupIDs           string  `json:"email_group_ids"`                    // Comma-separated email_notify_groups IDs; empty = all matching enabled groups
+	EmailTemplateID         string  `json:"email_template_id"`                  // Trigger email template ID; empty = default enabled TRIGGER template
+	EmailRecoveryTemplateID string  `json:"email_recovery_template_id"`         // Recovery email template ID; empty = default enabled RECOVERY template
+	Description             string  `json:"description"`
+	UpdatedAt               string  `json:"updated_at,omitempty"`
 }
 
 // TopInternalIPItem captures an internal host attributing most bandwidth during a line alert

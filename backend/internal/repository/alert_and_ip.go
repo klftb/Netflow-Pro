@@ -41,12 +41,15 @@ type ExporterLastSeenSample struct {
 func (r *ClickHouseRepo) ensureAlertTables(ctx context.Context) error {
 	tRules := `
 		CREATE TABLE IF NOT EXISTS ntopng.alert_rules (
-			id                 String,
-			name               String,
-			rule_type          LowCardinality(String),
-			enabled            UInt8 DEFAULT 1,
-			exporter_ip        String DEFAULT '',
-			if_index           UInt32 DEFAULT 0,
+			id                         String,
+			name                       String,
+			rule_type                  LowCardinality(String),
+			enabled                    UInt8 DEFAULT 1,
+			exporter_ip                String DEFAULT '',
+			match_device_groups        String DEFAULT '',
+			exclude_exporter_ips       String DEFAULT '',
+			exclude_device_groups      String DEFAULT '',
+			if_index                   UInt32 DEFAULT 0,
 			direction          LowCardinality(String) DEFAULT 'max',
 			metric_unit        LowCardinality(String) DEFAULT 'percent',
 			warning_threshold  Float64 DEFAULT 70,
@@ -54,15 +57,38 @@ func (r *ClickHouseRepo) ensureAlertTables(ctx context.Context) error {
 			min_baseline_mbps  Float64 DEFAULT 20,
 			duration_checks    UInt8 DEFAULT 1,
 			cooldown_minutes   UInt32 DEFAULT 10,
-			ignore_cidrs       String DEFAULT '',
-			notify_enabled     UInt8 DEFAULT 1,
-			description        String DEFAULT '',
-			updated_at         DateTime DEFAULT now()
+			ignore_cidrs               String DEFAULT '',
+			notify_enabled             UInt8 DEFAULT 1,
+			email_enabled              UInt8 DEFAULT 1,
+			email_severities           String DEFAULT '',
+			email_notify_on_resolve    LowCardinality(String) DEFAULT '',
+			email_group_ids            String DEFAULT '',
+			email_template_id          String DEFAULT '',
+			email_recovery_template_id String DEFAULT '',
+			description                String DEFAULT '',
+			updated_at                 DateTime DEFAULT now()
 		) ENGINE = ReplacingMergeTree(updated_at)
 		ORDER BY id
 	`
 	if err := r.conn.Exec(ctx, tRules); err != nil {
 		return fmt.Errorf("create alert_rules table: %w", err)
+	}
+
+	alterRuleCols := []string{
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS match_device_groups String DEFAULT ''",
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS exclude_exporter_ips String DEFAULT ''",
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS exclude_device_groups String DEFAULT ''",
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS email_enabled UInt8 DEFAULT 1",
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS email_severities String DEFAULT ''",
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS email_notify_on_resolve LowCardinality(String) DEFAULT ''",
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS email_group_ids String DEFAULT ''",
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS email_template_id String DEFAULT ''",
+		"ALTER TABLE ntopng.alert_rules ADD COLUMN IF NOT EXISTS email_recovery_template_id String DEFAULT ''",
+	}
+	for _, stmt := range alterRuleCols {
+		if err := r.conn.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("alter alert_rules column: %w", err)
+		}
 	}
 
 	tEvents := `
@@ -266,6 +292,7 @@ func (r *ClickHouseRepo) ensureAlertTables(ctx context.Context) error {
 		if existingIDs[rule.ID] {
 			continue
 		}
+		rule.EmailEnabled = true
 		if err := r.SaveAlertRule(ctx, rule); err == nil {
 			inserted = true
 		}
@@ -280,10 +307,15 @@ func (r *ClickHouseRepo) ensureAlertTables(ctx context.Context) error {
 func (r *ClickHouseRepo) GetAlertRules(ctx context.Context) ([]model.AlertRule, error) {
 	query := `
 		SELECT
-			id, name, rule_type, enabled, exporter_ip, if_index,
+			id, name, rule_type, enabled,
+			exporter_ip, match_device_groups, exclude_exporter_ips, exclude_device_groups,
+			if_index,
 			direction, metric_unit, warning_threshold, critical_threshold,
 			min_baseline_mbps, duration_checks, cooldown_minutes,
-			ignore_cidrs, notify_enabled, description, updated_at
+			ignore_cidrs, notify_enabled,
+			email_enabled, email_severities, email_notify_on_resolve,
+			email_group_ids, email_template_id, email_recovery_template_id,
+			description, updated_at
 		FROM ntopng.alert_rules FINAL
 		ORDER BY rule_type ASC, id ASC
 	`
@@ -296,13 +328,18 @@ func (r *ClickHouseRepo) GetAlertRules(ctx context.Context) ([]model.AlertRule, 
 	var rules []model.AlertRule
 	for rows.Next() {
 		var item model.AlertRule
-		var enabled, durChecks, notifyEnabled uint8
+		var enabled, durChecks, notifyEnabled, emailEnabled uint8
 		var updated time.Time
 		if err := rows.Scan(
-			&item.ID, &item.Name, &item.RuleType, &enabled, &item.ExporterIP, &item.IfIndex,
+			&item.ID, &item.Name, &item.RuleType, &enabled,
+			&item.ExporterIP, &item.MatchDeviceGroups, &item.ExcludeExporterIPs, &item.ExcludeDeviceGroups,
+			&item.IfIndex,
 			&item.Direction, &item.MetricUnit, &item.WarningThreshold, &item.CriticalThreshold,
 			&item.MinBaselineMbps, &durChecks, &item.CooldownMinutes,
-			&item.IgnoreCIDRs, &notifyEnabled, &item.Description, &updated,
+			&item.IgnoreCIDRs, &notifyEnabled,
+			&emailEnabled, &item.EmailSeverities, &item.EmailNotifyOnResolve,
+			&item.EmailGroupIDs, &item.EmailTemplateID, &item.EmailRecoveryTemplateID,
+			&item.Description, &updated,
 		); err == nil {
 			item.Enabled = enabled == 1
 			item.DurationChecks = durChecks
@@ -310,6 +347,7 @@ func (r *ClickHouseRepo) GetAlertRules(ctx context.Context) ([]model.AlertRule, 
 				item.DurationChecks = 1
 			}
 			item.NotifyEnabled = notifyEnabled == 1
+			item.EmailEnabled = emailEnabled == 1
 			item.UpdatedAt = updated.Format("2006-01-02 15:04:05")
 			rules = append(rules, item)
 		}
@@ -331,38 +369,103 @@ func (r *ClickHouseRepo) SaveAlertRule(ctx context.Context, rule model.AlertRule
 	if rule.DurationChecks == 0 {
 		rule.DurationChecks = 1
 	}
-	if rule.ExporterIP != "" {
-		cleanIP, _, err := ValidateIPOrCIDR(rule.ExporterIP, false)
-		if err != nil {
-			return fmt.Errorf("invalid exporter_ip: %w", err)
-		}
-		rule.ExporterIP = cleanIP
+	cleanIncIPs, err := normalizeExporterIPListCSV(rule.ExporterIP)
+	if err != nil {
+		return fmt.Errorf("invalid exporter_ip: %w", err)
 	}
-	var enabled, notifyEnabled uint8
+	rule.ExporterIP = cleanIncIPs
+	cleanExcIPs, err := normalizeExporterIPListCSV(rule.ExcludeExporterIPs)
+	if err != nil {
+		return fmt.Errorf("invalid exclude_exporter_ips: %w", err)
+	}
+	rule.ExcludeExporterIPs = cleanExcIPs
+	rule.MatchDeviceGroups = normalizeTrimCSV(rule.MatchDeviceGroups)
+	rule.ExcludeDeviceGroups = normalizeTrimCSV(rule.ExcludeDeviceGroups)
+
+	var enabled, notifyEnabled, emailEnabled uint8
 	if rule.Enabled {
 		enabled = 1
 	}
 	if rule.NotifyEnabled {
 		notifyEnabled = 1
 	}
+	if rule.EmailEnabled {
+		emailEnabled = 1
+	}
 
-	err := r.conn.Exec(ctx, `
+	// Normalize rule-level email condition & routing fields
+	rule.EmailSeverities = joinCSVUpper(strings.Split(rule.EmailSeverities, ","))
+	resolveMode := strings.ToLower(strings.TrimSpace(rule.EmailNotifyOnResolve))
+	if resolveMode != "true" && resolveMode != "false" {
+		resolveMode = ""
+	}
+	rule.EmailNotifyOnResolve = resolveMode
+	rule.EmailGroupIDs = normalizeTrimCSV(rule.EmailGroupIDs)
+	rule.EmailTemplateID = strings.TrimSpace(rule.EmailTemplateID)
+	rule.EmailRecoveryTemplateID = strings.TrimSpace(rule.EmailRecoveryTemplateID)
+
+	err = r.conn.Exec(ctx, `
 		INSERT INTO ntopng.alert_rules (
-			id, name, rule_type, enabled, exporter_ip, if_index,
+			id, name, rule_type, enabled,
+			exporter_ip, match_device_groups, exclude_exporter_ips, exclude_device_groups,
+			if_index,
 			direction, metric_unit, warning_threshold, critical_threshold,
 			min_baseline_mbps, duration_checks, cooldown_minutes,
-			ignore_cidrs, notify_enabled, description, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+			ignore_cidrs, notify_enabled,
+			email_enabled, email_severities, email_notify_on_resolve,
+			email_group_ids, email_template_id, email_recovery_template_id,
+			description, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
 	`,
-		rule.ID, rule.Name, rule.RuleType, enabled, rule.ExporterIP, rule.IfIndex,
+		rule.ID, rule.Name, rule.RuleType, enabled,
+		rule.ExporterIP, rule.MatchDeviceGroups, rule.ExcludeExporterIPs, rule.ExcludeDeviceGroups,
+		rule.IfIndex,
 		rule.Direction, rule.MetricUnit, rule.WarningThreshold, rule.CriticalThreshold,
 		rule.MinBaselineMbps, rule.DurationChecks, rule.CooldownMinutes,
-		rule.IgnoreCIDRs, notifyEnabled, rule.Description,
+		rule.IgnoreCIDRs, notifyEnabled,
+		emailEnabled, rule.EmailSeverities, rule.EmailNotifyOnResolve,
+		rule.EmailGroupIDs, rule.EmailTemplateID, rule.EmailRecoveryTemplateID,
+		rule.Description,
 	)
 	if err == nil {
 		_ = r.conn.Exec(ctx, "OPTIMIZE TABLE ntopng.alert_rules FINAL")
 	}
 	return err
+}
+
+func normalizeTrimCSV(raw string) string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, p := range strings.Split(raw, ",") {
+		v := strings.TrimSpace(p)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return strings.Join(out, ",")
+}
+
+func normalizeExporterIPListCSV(raw string) (string, error) {
+	var out []string
+	seen := make(map[string]bool)
+	for _, p := range strings.Split(raw, ",") {
+		v := strings.TrimSpace(p)
+		if v == "" {
+			continue
+		}
+		cleanIP, _, err := ValidateIPOrCIDR(v, false)
+		if err != nil {
+			return "", err
+		}
+		if seen[cleanIP] {
+			continue
+		}
+		seen[cleanIP] = true
+		out = append(out, cleanIP)
+	}
+	return strings.Join(out, ","), nil
 }
 
 // DeleteAlertRule deletes an alert rule by ID

@@ -2,7 +2,7 @@
   <div class="glass-card">
     <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
       <div>
-        <h6 class="fw-bold mb-1"><i class="fas fa-users text-success me-2"></i>3. 告警通知人员组</h6>
+        <h6 class="fw-bold mb-1"><i class="fas fa-users text-muted-custom me-2"></i>2. 告警通知人员组</h6>
         <div class="small text-muted-custom">按值班组/部门管理收件人邮箱，可单独限定本组接收级别（不选则继承全局触发条件）。</div>
       </div>
       <button v-if="store.isAdmin.value" class="btn btn-sm btn-primary" @click="openNew">

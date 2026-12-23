@@ -42,6 +42,7 @@ type Engine struct {
 	emailTemplates    []model.EmailTemplate
 	alertSilences     []model.AlertSilence
 	rules             []model.AlertRule
+	exporterMeta      map[string]model.ExporterDevice
 	eventsByKey       map[string]*model.AlertEvent
 	streakCounters    map[string]int
 	lastNotified      map[string]time.Time
@@ -59,6 +60,7 @@ func NewEngine(repo *repository.ClickHouseRepo, resolver *repository.IPResolver,
 		running:           true,
 		portScanThreshold: 100,
 		silenceMinutes:    5,
+		exporterMeta:      make(map[string]model.ExporterDevice),
 		eventsByKey:       make(map[string]*model.AlertEvent),
 		streakCounters:    make(map[string]int),
 		lastNotified:      make(map[string]time.Time),
@@ -71,6 +73,102 @@ func (e *Engine) SetResolver(resolver *repository.IPResolver) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.resolver = resolver
+}
+
+// GetRuleSnapshot returns a thread-safe copy of the alert rule matching ruleID, or nil if absent.
+func (e *Engine) GetRuleSnapshot(ruleID string) *model.AlertRule {
+	if strings.TrimSpace(ruleID) == "" {
+		return nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for i := range e.rules {
+		if e.rules[i].ID == ruleID {
+			cp := e.rules[i]
+			return &cp
+		}
+	}
+	return nil
+}
+
+func deviceMatchesGroupToken(exporterIP string, dev model.ExporterDevice, hasMeta bool, token string) bool {
+	t := strings.TrimSpace(token)
+	if t == "" {
+		return false
+	}
+	low := strings.ToLower(t)
+	if strings.HasPrefix(low, "type:") {
+		return hasMeta && strings.EqualFold(strings.TrimSpace(dev.DeviceType), strings.TrimSpace(t[5:]))
+	}
+	if strings.HasPrefix(low, "location:") {
+		return hasMeta && strings.EqualFold(strings.TrimSpace(dev.Location), strings.TrimSpace(t[9:]))
+	}
+	if strings.EqualFold(strings.TrimSpace(exporterIP), t) {
+		return true
+	}
+	return hasMeta && (strings.EqualFold(strings.TrimSpace(dev.DeviceType), t) || strings.EqualFold(strings.TrimSpace(dev.Location), t))
+}
+
+// RuleMatchesExporter checks include (exporter_ip / match_device_groups) and exclude
+// (exclude_exporter_ips / exclude_device_groups). Exclude always takes precedence.
+func RuleMatchesExporter(rule model.AlertRule, exporterIP string, exporters map[string]model.ExporterDevice) bool {
+	ip := strings.TrimSpace(exporterIP)
+	dev, hasMeta := exporters[ip]
+
+	for _, exIP := range splitRuleCSV(rule.ExcludeExporterIPs) {
+		if strings.EqualFold(exIP, ip) {
+			return false
+		}
+	}
+	for _, exGrp := range splitRuleCSV(rule.ExcludeDeviceGroups) {
+		if deviceMatchesGroupToken(ip, dev, hasMeta, exGrp) {
+			return false
+		}
+	}
+
+	incIPs := splitRuleCSV(rule.ExporterIP)
+	incGrps := splitRuleCSV(rule.MatchDeviceGroups)
+	if len(incIPs) == 0 && len(incGrps) == 0 {
+		return true
+	}
+	for _, okIP := range incIPs {
+		if strings.EqualFold(okIP, ip) {
+			return true
+		}
+	}
+	for _, okGrp := range incGrps {
+		if deviceMatchesGroupToken(ip, dev, hasMeta, okGrp) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) ruleMatchesExporter(rule model.AlertRule, exporterIP string) bool {
+	e.mu.RLock()
+	meta := e.exporterMeta
+	e.mu.RUnlock()
+	return RuleMatchesExporter(rule, exporterIP, meta)
+}
+
+func (e *Engine) refreshExporterMeta(ctx context.Context) {
+	if e.repo == nil {
+		return
+	}
+	devs, err := e.repo.GetExporterDevices(ctx)
+	if err != nil {
+		return
+	}
+	m := make(map[string]model.ExporterDevice, len(devs))
+	for _, d := range devs {
+		ip := strings.TrimSpace(d.ExporterIP)
+		if ip != "" {
+			m[ip] = d
+		}
+	}
+	e.mu.Lock()
+	e.exporterMeta = m
+	e.mu.Unlock()
 }
 
 func (e *Engine) getResolver() *repository.IPResolver {
@@ -110,6 +208,7 @@ func (e *Engine) ReloadFromDB(ctx context.Context) {
 	alertSilences, _ := e.repo.GetAlertSilences(qCtx)
 	rules, rErr := e.repo.GetAlertRules(qCtx)
 	events, eErr := e.repo.GetAlertEvents(qCtx, 200)
+	e.refreshExporterMeta(qCtx)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -425,6 +524,7 @@ func (e *Engine) EvaluateOnce() {
 	if len(rules) == 0 {
 		return
 	}
+	e.refreshExporterMeta(ctx)
 
 	var needIfaceTraffic, needBaseline, needPortScan, needSilence bool
 	for _, r := range rules {
@@ -526,7 +626,7 @@ func (e *Engine) evalBandwidthRule(
 	activeKeys map[string]bool,
 ) {
 	for _, s := range samples {
-		if rule.ExporterIP != "" && rule.ExporterIP != s.ExporterIP {
+		if !e.ruleMatchesExporter(rule, s.ExporterIP) {
 			continue
 		}
 		if rule.IfIndex > 0 && rule.IfIndex != s.IfIndex {
@@ -615,7 +715,7 @@ func (e *Engine) evalSpikeRule(
 	activeKeys map[string]bool,
 ) {
 	for _, s := range samples {
-		if rule.ExporterIP != "" && rule.ExporterIP != s.ExporterIP {
+		if !e.ruleMatchesExporter(rule, s.ExporterIP) {
 			continue
 		}
 		if rule.IfIndex > 0 && rule.IfIndex != s.IfIndex {
@@ -823,7 +923,7 @@ func (e *Engine) evalPortScanRule(ctx context.Context, rule model.AlertRule, act
 	}
 	res := e.getResolver()
 	for _, h := range hits {
-		if rule.ExporterIP != "" && rule.ExporterIP != h.ExporterIP {
+		if !e.ruleMatchesExporter(rule, h.ExporterIP) {
 			continue
 		}
 		severity, thresh, _ := evaluateThresholds(float64(h.ScannedPorts), rule.WarningThreshold, rule.CriticalThreshold, SeverityHigh)
@@ -844,7 +944,7 @@ func (e *Engine) evalSilenceRule(ctx context.Context, rule model.AlertRule, acti
 		return
 	}
 	for _, s := range samples {
-		if rule.ExporterIP != "" && rule.ExporterIP != s.ExporterIP {
+		if !e.ruleMatchesExporter(rule, s.ExporterIP) {
 			continue
 		}
 		if !s.HasFlows {
@@ -965,9 +1065,12 @@ func (e *Engine) recordOrUpdateAlert(ctx context.Context, rule model.AlertRule, 
 		cooldown = 10 * time.Minute
 	}
 	lastSent := e.lastNotified[incoming.DedupKey]
-	webhookReady := e.notifyCfg.Enabled && strings.TrimSpace(e.notifyCfg.WebhookURL) != ""
-	emailEligible := strings.TrimSpace(e.notifyCfg.SMTPHost) != "" && MatchEmailConditions(e.emailConds, incoming)
-	if rule.NotifyEnabled && (webhookReady || emailEligible) && (lastSent.IsZero() || now.Sub(lastSent) >= cooldown) {
+	webhookReady := rule.NotifyEnabled && e.notifyCfg.Enabled && strings.TrimSpace(e.notifyCfg.WebhookURL) != ""
+	emailEligible := false
+	if strings.TrimSpace(e.notifyCfg.SMTPHost) != "" {
+		emailEligible, _ = ShouldSendEmailForRule(&rule, e.emailConds, incoming, false)
+	}
+	if (webhookReady || emailEligible) && (lastSent.IsZero() || now.Sub(lastSent) >= cooldown) {
 		shouldNotify = true
 		e.lastNotified[incoming.DedupKey] = now
 		e.eventsByKey[incoming.DedupKey].Notified = true
@@ -1018,10 +1121,9 @@ func (e *Engine) resolveClearedEvents(ctx context.Context, activeKeys map[string
 	for _, ev := range resolved {
 		log.Printf("[ALERT][RESOLVED] %s (%s)", ev.Title, ev.ID)
 		e.persistEventSnapshot(ctx, ev)
-		if notifyCfg.NotifyOnResolve {
-			e.dispatchAlertChannels(ev, true)
-		}
+		e.dispatchAlertChannels(ev, true)
 	}
+	_ = notifyCfg
 }
 
 // ResolveIgnoredAlerts immediately resolves OPEN/ACKED alerts matching a rule's allowlist CIDRs/IPs

@@ -122,7 +122,7 @@ func (e *Engine) evalHostSweepRule(ctx context.Context, rule model.AlertRule, ac
 	}
 	res := e.getResolver()
 	for _, h := range hits {
-		if rule.ExporterIP != "" && rule.ExporterIP != h.ExporterIP {
+		if !e.ruleMatchesExporter(rule, h.ExporterIP) {
 			continue
 		}
 		severity, thresh, _ := evaluateThresholds(float64(h.TargetCount), rule.WarningThreshold, rule.CriticalThreshold, SeverityHigh)
@@ -189,7 +189,7 @@ func (e *Engine) evalExposureRule(ctx context.Context, rule model.AlertRule, ext
 	}
 	res := e.getResolver()
 	for _, h := range hits {
-		if rule.ExporterIP != "" && rule.ExporterIP != h.ExporterIP {
+		if !e.ruleMatchesExporter(rule, h.ExporterIP) {
 			continue
 		}
 		severity, thresh, _ := evaluateThresholds(float64(h.ExternalSrcCount), rule.WarningThreshold, rule.CriticalThreshold, SeverityHigh)
@@ -269,7 +269,7 @@ func (e *Engine) evalExfiltrationRule(ctx context.Context, rule model.AlertRule,
 	}
 	res := e.getResolver()
 	for _, h := range hits {
-		if rule.ExporterIP != "" && rule.ExporterIP != h.ExporterIP {
+		if !e.ruleMatchesExporter(rule, h.ExporterIP) {
 			continue
 		}
 		upMB := float64(h.UploadBytes) / (1024 * 1024)
@@ -384,7 +384,7 @@ func (e *Engine) evalFloodTunnelRule(ctx context.Context, rule model.AlertRule, 
 	}
 	res := e.getResolver()
 	for _, h := range hits {
-		if rule.ExporterIP != "" && rule.ExporterIP != h.ExporterIP {
+		if !e.ruleMatchesExporter(rule, h.ExporterIP) {
 			continue
 		}
 		effWarn := float64(warnPkts)

@@ -2,8 +2,8 @@
   <div class="glass-card">
     <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
       <div>
-        <h6 class="fw-bold mb-1"><i class="fas fa-filter text-warning me-2"></i>2. 邮件告警触发条件与级别</h6>
-        <div class="small text-muted-custom">控制邮件告警总开关、哪些告警级别与策略类型会触发邮件通知（默认仅 CRITICAL）。</div>
+        <h6 class="fw-bold mb-1"><i class="fas fa-filter text-muted-custom me-2"></i>4. 全局邮件总开关与默认兜底条件</h6>
+        <div class="small text-muted-custom">作为总开关与默认值使用：单条告警策略可在「告警规则与通知策略」中独立覆盖触发级别、恢复通知、通知模板与人员组（默认仅 CRITICAL）。</div>
       </div>
       <button v-if="store.isAdmin.value" class="btn btn-sm btn-primary" :disabled="saving" @click="save">
         <span v-if="saving" class="spinner-border spinner-border-sm me-1"></span>

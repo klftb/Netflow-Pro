@@ -647,3 +647,120 @@ func TestEmailCenter_ConditionsGroupsSilenceAndTemplate(t *testing.T) {
 		t.Fatalf("expected escaped HTML and deep link, got: %s", body)
 	}
 }
+
+func TestStrategyLevelEmailRouting(t *testing.T) {
+	globalCond := model.EmailConditions{
+		Enabled:         true,
+		Severities:      []string{"CRITICAL"},
+		RuleTypes:       []string{"BANDWIDTH_UTILIZATION"},
+		NotifyOnResolve: false,
+	}
+	evHigh := model.AlertEvent{ID: "H1", RuleID: "r-sec", Type: "HOST_SWEEP_SCAN", Severity: SeverityHigh, Source: "10.0.5.9"}
+	evCrit := model.AlertEvent{ID: "C1", RuleID: "r-sec", Type: "HOST_SWEEP_SCAN", Severity: SeverityCritical, Source: "10.0.5.9"}
+
+	// 1. Default rule without custom email fields inherits global defaults (CRITICAL + global RuleTypes + NotifyOnResolve=false)
+	defaultRule := &model.AlertRule{ID: "r-default", EmailEnabled: true}
+	if ok, _ := ShouldSendEmailForRule(defaultRule, globalCond, evHigh, false); ok {
+		t.Fatal("default rule must inherit global CRITICAL filter")
+	}
+	if ok, _ := ShouldSendEmailForRule(defaultRule, globalCond, evCrit, false); ok {
+		t.Fatal("default rule must inherit global RuleTypes filter")
+	}
+
+	// 2. Strategy with custom email conditions overrides level, recovery flag, and bypasses legacy global RuleTypes filter
+	secRule := &model.AlertRule{
+		ID:                      "r-sec",
+		EmailEnabled:            true,
+		EmailSeverities:         "CRITICAL,HIGH",
+		EmailNotifyOnResolve:    "true",
+		EmailGroupIDs:           "g-sec",
+		EmailTemplateID:         "tpl-sec-trig",
+		EmailRecoveryTemplateID: "tpl-sec-rec",
+	}
+	if ok, reason := ShouldSendEmailForRule(secRule, globalCond, evHigh, false); !ok {
+		t.Fatalf("expected strategy HIGH condition to pass, got blocked: %s", reason)
+	}
+	if ok, reason := ShouldSendEmailForRule(secRule, globalCond, evHigh, true); !ok {
+		t.Fatalf("expected strategy recovery override to pass, got blocked: %s", reason)
+	}
+
+	// 3. Strategy with EmailEnabled=false must never send email
+	mutedRule := &model.AlertRule{ID: "r-muted", EmailEnabled: false, EmailSeverities: "CRITICAL,HIGH"}
+	if ok, _ := ShouldSendEmailForRule(mutedRule, globalCond, evCrit, false); ok {
+		t.Fatal("disabled rule email must not send")
+	}
+
+	// 4. Global kill-switch stops email even if rule enables it
+	globalOff := globalCond
+	globalOff.Enabled = false
+	if ok, _ := ShouldSendEmailForRule(secRule, globalOff, evCrit, false); ok {
+		t.Fatal("global kill-switch must stop email delivery")
+	}
+
+	// 5. Explicit group binding overrides group's own severity tag & excludes unbound groups
+	groups := []model.EmailNotifyGroup{
+		{ID: "g-noc", Name: "NOC组", Recipients: "noc@example.com", Enabled: true},
+		{ID: "g-sec", Name: "安全组", Recipients: "sec@example.com", Severities: []string{"CRITICAL"}, Enabled: true},
+		{ID: "g-off", Name: "停用安全组", Recipients: "off@example.com", Enabled: false},
+	}
+	rcpts, names := ResolveEmailRecipientsForRule(groups, "legacy@example.com", evHigh, secRule)
+	if len(rcpts) != 1 || rcpts[0] != "sec@example.com" || len(names) != 1 || names[0] != "安全组" {
+		t.Fatalf("expected only bound enabled group sec@example.com, got rcpts=%v names=%v", rcpts, names)
+	}
+
+	// 6. Explicit template binding for TRIGGER and RECOVERY (with fallback when disabled)
+	tpls := []model.EmailTemplate{
+		{ID: "tpl-default", Name: "默认触发", EventKind: "TRIGGER", Enabled: true},
+		{ID: "tpl-sec-trig", Name: "安全触发", EventKind: "TRIGGER", Enabled: true},
+		{ID: "tpl-sec-rec", Name: "安全恢复", EventKind: "RECOVERY", Enabled: true},
+	}
+	if got := SelectEmailTemplateForRule(tpls, "TRIGGER", secRule); got.ID != "tpl-sec-trig" {
+		t.Fatalf("expected tpl-sec-trig, got %s", got.ID)
+	}
+	if got := SelectEmailTemplateForRule(tpls, "RECOVERY", secRule); got.ID != "tpl-sec-rec" {
+		t.Fatalf("expected tpl-sec-rec, got %s", got.ID)
+	}
+	if got := SelectEmailTemplateForRule(tpls, "TRIGGER", defaultRule); got.ID != "tpl-default" {
+		t.Fatalf("expected fallback tpl-default, got %s", got.ID)
+	}
+}
+
+func TestRuleMatchesExporter_IncludeExcludeAndGroups(t *testing.T) {
+	exporters := map[string]model.ExporterDevice{
+		"198.51.100.1": {ExporterIP: "198.51.100.1", DeviceName: "FW-HQ", DeviceType: "Firewall", Location: "HQ"},
+		"198.51.100.2": {ExporterIP: "198.51.100.2", DeviceName: "FW-BR", DeviceType: "Firewall", Location: "Branch"},
+		"198.51.100.3": {ExporterIP: "198.51.100.3", DeviceName: "SW-HQ", DeviceType: "Switch", Location: "HQ"},
+		"198.51.100.4": {ExporterIP: "198.51.100.4", DeviceName: "SW-LAB", DeviceType: "Switch", Location: "Lab"},
+	}
+
+	// 1. Empty include/exclude matches all devices (including unregistered exporters)
+	if !RuleMatchesExporter(model.AlertRule{}, "198.51.100.99", exporters) {
+		t.Fatal("empty rule must match all exporters")
+	}
+
+	// 2. Match device group (type:Firewall) OR specific IP (198.51.100.3)
+	rInc := model.AlertRule{MatchDeviceGroups: "type:Firewall", ExporterIP: "198.51.100.3"}
+	if !RuleMatchesExporter(rInc, "198.51.100.1", exporters) ||
+		!RuleMatchesExporter(rInc, "198.51.100.2", exporters) ||
+		!RuleMatchesExporter(rInc, "198.51.100.3", exporters) ||
+		RuleMatchesExporter(rInc, "198.51.100.4", exporters) {
+		t.Fatal("unexpected include match result for type:Firewall OR 198.51.100.3")
+	}
+
+	// 3. Match location:HQ AND exclude specific IP (exclude always wins)
+	rExcIP := model.AlertRule{MatchDeviceGroups: "location:HQ", ExcludeExporterIPs: "198.51.100.3"}
+	if !RuleMatchesExporter(rExcIP, "198.51.100.1", exporters) ||
+		RuleMatchesExporter(rExcIP, "198.51.100.3", exporters) ||
+		RuleMatchesExporter(rExcIP, "198.51.100.2", exporters) {
+		t.Fatal("exclude IP must override include location:HQ")
+	}
+
+	// 4. All devices EXCEPT excluded group (type:Switch) and excluded location:Branch
+	rExcGrp := model.AlertRule{ExcludeDeviceGroups: "type:Switch,location:Branch"}
+	if !RuleMatchesExporter(rExcGrp, "198.51.100.1", exporters) ||
+		RuleMatchesExporter(rExcGrp, "198.51.100.2", exporters) ||
+		RuleMatchesExporter(rExcGrp, "198.51.100.3", exporters) ||
+		RuleMatchesExporter(rExcGrp, "198.51.100.4", exporters) {
+		t.Fatal("exclude groups must filter out matching types/locations")
+	}
+}

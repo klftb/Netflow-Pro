@@ -246,8 +246,11 @@ CREATE TABLE IF NOT EXISTS ntopng.alert_rules (
     name               String,
     rule_type          LowCardinality(String),
     enabled            UInt8 DEFAULT 1,
-    exporter_ip        String DEFAULT '',
-    if_index           UInt32 DEFAULT 0,
+    exporter_ip                String DEFAULT '',
+    match_device_groups        String DEFAULT '',
+    exclude_exporter_ips       String DEFAULT '',
+    exclude_device_groups      String DEFAULT '',
+    if_index                   UInt32 DEFAULT 0,
     direction          LowCardinality(String) DEFAULT 'max',
     metric_unit        LowCardinality(String) DEFAULT 'percent',
     warning_threshold  Float64 DEFAULT 70,
@@ -255,10 +258,16 @@ CREATE TABLE IF NOT EXISTS ntopng.alert_rules (
     min_baseline_mbps  Float64 DEFAULT 20,
     duration_checks    UInt8 DEFAULT 1,
     cooldown_minutes   UInt32 DEFAULT 10,
-    ignore_cidrs       String DEFAULT '',
-    notify_enabled     UInt8 DEFAULT 1,
-    description        String DEFAULT '',
-    updated_at         DateTime DEFAULT now()
+    ignore_cidrs               String DEFAULT '',
+    notify_enabled             UInt8 DEFAULT 1,
+    email_enabled              UInt8 DEFAULT 1,
+    email_severities           String DEFAULT '',
+    email_notify_on_resolve    LowCardinality(String) DEFAULT '',
+    email_group_ids            String DEFAULT '',
+    email_template_id          String DEFAULT '',
+    email_recovery_template_id String DEFAULT '',
+    description                String DEFAULT '',
+    updated_at                 DateTime DEFAULT now()
 ) ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY id;
 

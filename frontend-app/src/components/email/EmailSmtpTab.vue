@@ -2,7 +2,7 @@
   <div class="glass-card">
     <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
       <div>
-        <h6 class="fw-bold mb-1"><i class="fas fa-server text-info me-2"></i>1. SMTP 邮箱服务器配置</h6>
+        <h6 class="fw-bold mb-1"><i class="fas fa-server text-muted-custom me-2"></i>3. SMTP 邮箱服务器配置</h6>
         <div class="small text-muted-custom">所有参数持久化保存于数据库，密码经脱敏回显，留空或保持掩码不覆盖原密码。</div>
       </div>
       <button v-if="store.isAdmin.value" class="btn btn-sm btn-primary" :disabled="saving" @click="save">
